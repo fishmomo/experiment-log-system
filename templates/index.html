@@ -1,0 +1,112 @@
+{% extends "base.html" %}
+
+{% block title %}日志列表 - 试验日志记录系统{% endblock %}
+
+{% block content %}
+<section class="page-head">
+  <div>
+    <span class="eyebrow">业务台账</span>
+    <h1>日志列表</h1>
+    <p>当前以 {{ user.name }} 身份查看。Agent 为只读角色。</p>
+  </div>
+  {% if can_create %}
+    <div class="actions">
+      <a class="button" href="/logs/new?log_type=uav&{{ query_user }}">新建无人机飞行日志</a>
+      <a class="button secondary" href="/logs/new?log_type=sound_wave&{{ query_user }}">新建声波作业日志</a>
+    </div>
+  {% endif %}
+</section>
+
+<section class="summary-strip">
+  <div>
+    <span>日志总数</span>
+    <strong>{{ logs | length }}</strong>
+  </div>
+  <div>
+    <span>当前角色</span>
+    <strong>{{ user.name }}</strong>
+  </div>
+  <div>
+    <span>权限状态</span>
+    <strong>{% if can_create %}可新建日志{% else %}只读{% endif %}</strong>
+  </div>
+</section>
+
+<section class="workspace-toolbar" aria-label="日志筛选">
+  <label>
+    搜索日志
+    <input type="search" data-log-search placeholder="输入标题、负责人或类型">
+  </label>
+  <label>
+    日志类型
+    <select data-log-type>
+      <option value="">全部类型</option>
+      <option value="无人机飞行日志">无人机飞行日志</option>
+      <option value="声波作业日志">声波作业日志</option>
+    </select>
+  </label>
+  <div class="toolbar-note">当前筛选 <strong data-visible-count>{{ logs | length }}</strong> 条</div>
+</section>
+
+<section class="panel">
+  {% if logs %}
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>类型</th>
+          <th>标题</th>
+          <th>负责人</th>
+          <th>更新时间</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for log in logs %}
+          <tr data-log-row data-title="{{ log.title }}" data-owner="{{ log.owner_name }}" data-type="{{ log.type_label }}">
+            <td><span class="type-pill">{{ log.type_label }}</span></td>
+            <td class="title-cell">{{ log.title }}</td>
+            <td>{{ log.owner_name }}</td>
+            <td>{{ log.updated_at }}</td>
+            <td><a class="table-link" href="/logs/{{ log.id }}?{{ query_user }}">查看</a></td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <div class="empty compact-empty is-hidden" data-filter-empty>没有符合筛选条件的日志</div>
+  {% else %}
+    <div class="empty">
+      <h2>还没有日志</h2>
+      <p>先新建一条无人机飞行日志或声波作业日志，完成阶段 1/2 的人工测评。</p>
+    </div>
+  {% endif %}
+</section>
+
+<script>
+  (() => {
+    const searchInput = document.querySelector('[data-log-search]');
+    const typeSelect = document.querySelector('[data-log-type]');
+    const rows = Array.from(document.querySelectorAll('[data-log-row]'));
+    const visibleCount = document.querySelector('[data-visible-count]');
+    const emptyState = document.querySelector('[data-filter-empty]');
+
+    function applyFilters() {
+      const keyword = (searchInput?.value || '').trim().toLowerCase();
+      const selectedType = typeSelect?.value || '';
+      let count = 0;
+      rows.forEach((row) => {
+        const haystack = `${row.dataset.title || ''} ${row.dataset.owner || ''} ${row.dataset.type || ''}`.toLowerCase();
+        const matchesKeyword = !keyword || haystack.includes(keyword);
+        const matchesType = !selectedType || row.dataset.type === selectedType;
+        const visible = matchesKeyword && matchesType;
+        row.classList.toggle('is-hidden', !visible);
+        if (visible) count += 1;
+      });
+      if (visibleCount) visibleCount.textContent = String(count);
+      if (emptyState) emptyState.classList.toggle('is-hidden', count !== 0);
+    }
+
+    searchInput?.addEventListener('input', applyFilters);
+    typeSelect?.addEventListener('change', applyFilters);
+  })();
+</script>
+{% endblock %}

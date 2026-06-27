@@ -1,0 +1,1167 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+import shutil
+import uuid
+import zipfile
+import base64
+import re
+from datetime import datetime
+from html import escape
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, quote
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "data"
+DB_PATH = DATA_DIR / "app.db"
+COMMENT_ATTACHMENTS_DIR = DATA_DIR / "comment_attachments"
+PROCESS_IMAGES_DIR = DATA_DIR / "process_images"
+
+COMMENT_ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
+PROCESS_IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+
+app = FastAPI(title="试验日志记录系统")
+app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
+app.mount("/comment-attachments", StaticFiles(directory=COMMENT_ATTACHMENTS_DIR), name="comment_attachments")
+app.mount("/process-images", StaticFiles(directory=PROCESS_IMAGES_DIR), name="process_images")
+templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
+
+
+USERS = [
+    {"id": 1, "name": "用户1", "role": "user"},
+    {"id": 2, "name": "用户2", "role": "user"},
+    {"id": 3, "name": "管理员", "role": "admin"},
+    {"id": 4, "name": "Agent", "role": "agent"},
+]
+
+LOG_TYPES = {
+    "uav": {
+        "label": "无人机飞行日志",
+        "brief": [
+            ("flight_date", "飞行日期", "date"),
+            ("purpose", "试验目的", "textarea"),
+            ("takeoff_time", "起飞时间", "time"),
+            ("landing_time", "降落时间", "time"),
+            ("operation_done", "是否作业", "select_yes_no"),
+            ("weather_environment", "飞行气象环境条件", "textarea"),
+            ("initial_result", "初步结果", "textarea"),
+        ],
+        "optional": [
+            ("operation_status", "作业情况", "textarea"),
+            ("operation_method", "作业手段", "select_operation_method"),
+            ("operation_start_time", "作业开始时间", "time"),
+            ("operation_end_time", "作业结束时间", "time"),
+            ("cloud_base_height", "云底高度", "text"),
+            ("zero_degree_height", "0℃层高度", "text"),
+            ("entered_cloud", "是否入云", "select_yes_no"),
+            ("process_record", "过程记录", "textarea"),
+            ("review", "飞行复盘", "textarea"),
+        ],
+    },
+    "sound_wave": {
+        "label": "声波作业日志",
+        "brief": [
+            ("date", "日期", "date"),
+            ("purpose", "试验目的", "textarea"),
+            ("weather_type", "作业天气类型", "text"),
+            ("operation_status", "作业情况", "textarea"),
+            ("observation_status", "观测情况", "textarea"),
+            ("initial_result", "初步结果", "textarea"),
+        ],
+        "optional": [
+            ("frequency", "频率", "text"),
+            ("period", "时段", "text"),
+            ("sound_pressure_1m", "@1m声压级", "text"),
+            ("cloud_base_height_before", "作业前云底高度", "text"),
+            ("cloud_thickness", "云层厚度", "text"),
+            ("ground_wind_speed", "地面风速", "text"),
+            ("process_record", "过程记录", "textarea"),
+            ("review", "试验复盘", "textarea"),
+        ],
+    },
+}
+
+WIDE_FIELDS = {"initial_result", "process_record", "review"}
+OPERATION_DEPENDENT_FIELDS = {"operation_method", "operation_start_time", "operation_end_time"}
+OPERATION_METHOD_OPTIONS = ["暖云焰条（长）", "暖云焰条（短）", "冷云焰条（长）", "冷云焰条（短）", "声波发生器", "吸湿剂粉剂", "其他"]
+
+
+def now_text() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def get_db() -> sqlite3.Connection:
+    DATA_DIR.mkdir(exist_ok=True)
+    COMMENT_ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
+    PROCESS_IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db() -> None:
+    with get_db() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                log_type TEXT NOT NULL,
+                title TEXT NOT NULL,
+                creator_id INTEGER NOT NULL,
+                owner_id INTEGER NOT NULL,
+                fields_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS comments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                log_id INTEGER NOT NULL,
+                parent_id INTEGER,
+                author_id INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                mention_user_id INTEGER,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(log_id) REFERENCES logs(id) ON DELETE CASCADE,
+                FOREIGN KEY(parent_id) REFERENCES comments(id) ON DELETE CASCADE
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS comment_attachments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                comment_id INTEGER NOT NULL,
+                original_name TEXT NOT NULL,
+                stored_name TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(comment_id) REFERENCES comments(id) ON DELETE CASCADE
+            )
+            """
+        )
+        for user in USERS:
+            conn.execute(
+                """
+                INSERT INTO users (id, name, role)
+                VALUES (:id, :name, :role)
+                ON CONFLICT(id) DO UPDATE SET name = excluded.name, role = excluded.role
+                """,
+                user,
+            )
+        migrate_process_record_images(conn)
+
+
+@app.on_event("startup")
+def startup() -> None:
+    init_db()
+
+
+def row_to_user(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    return dict(row) if row else None
+
+
+def row_to_log(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    data = dict(row)
+    data["fields"] = json.loads(data.pop("fields_json") or "{}")
+    data["type_label"] = LOG_TYPES[data["log_type"]]["label"]
+    return data
+
+
+def row_to_comment(row: sqlite3.Row) -> dict[str, Any]:
+    return dict(row) | {"attachments": [], "replies": []}
+
+
+def get_user(user_id: int) -> dict[str, Any]:
+    with get_db() as conn:
+        user = row_to_user(conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone())
+    if not user:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    return user
+
+
+def current_user(request: Request) -> dict[str, Any]:
+    raw_id = request.query_params.get("user_id", "1")
+    try:
+        user_id = int(raw_id)
+    except ValueError:
+        user_id = 1
+    return get_user(user_id)
+
+
+def context(request: Request, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    user = current_user(request)
+    data = {
+        "request": request,
+        "user": user,
+        "users": USERS,
+        "log_types": LOG_TYPES,
+        "wide_fields": WIDE_FIELDS,
+        "operation_dependent_fields": OPERATION_DEPENDENT_FIELDS,
+        "operation_method_options": OPERATION_METHOD_OPTIONS,
+        "frequency_period_rows": frequency_period_rows,
+        "query_user": f"user_id={user['id']}",
+    }
+    if extra:
+        data.update(extra)
+    return data
+
+
+def can_edit(user: dict[str, Any], log: dict[str, Any]) -> bool:
+    if user["role"] == "admin":
+        return True
+    if user["role"] == "agent":
+        return False
+    return log["creator_id"] == user["id"] or log["owner_id"] == user["id"]
+
+
+def can_comment(user: dict[str, Any]) -> bool:
+    return user["role"] != "agent"
+
+
+def can_delete_comment(user: dict[str, Any], comment: dict[str, Any]) -> bool:
+    return user["role"] == "admin" or comment["author_id"] == user["id"]
+
+
+def parse_form_body(body: bytes) -> dict[str, str]:
+    parsed = parse_qs(body.decode("utf-8"), keep_blank_values=True)
+    return {key: values[-1] if values else "" for key, values in parsed.items()}
+
+
+def fields_for(log_type: str) -> list[tuple[str, str, str]]:
+    config = LOG_TYPES[log_type]
+    return config["brief"] + config["optional"]
+
+
+def validate_log_form(log_type: str, form: dict[str, str]) -> list[str]:
+    errors: list[str] = []
+    for field_name, label, _ in LOG_TYPES[log_type]["brief"]:
+        if not form.get(field_name, "").strip():
+            errors.append(f"{label}为必填项")
+    if log_type == "uav" and form.get("operation_done") == "是":
+        if not form.get("operation_method", "").strip():
+            errors.append("确认作业后，作业手段为必填项")
+        if not form.get("operation_start_time", "").strip():
+            errors.append("确认作业后，作业开始时间为必填项")
+        if not form.get("operation_end_time", "").strip():
+            errors.append("确认作业后，作业结束时间为必填项")
+    if not form.get("owner_id", "").strip():
+        errors.append("负责人为必填项")
+    return errors
+
+
+def build_log_payload(log_type: str, form: dict[str, str]) -> dict[str, str]:
+    payload = {field_name: form.get(field_name, "").strip() for field_name, _, _ in fields_for(log_type)}
+    if "process_record" in payload:
+        payload["process_record"] = sanitize_process_record_html(payload["process_record"])
+    if log_type == "sound_wave":
+        rows = frequency_period_rows_from_raw(form.get("frequency_period_rows", "[]"))
+        payload["frequency_period_rows"] = json.dumps(rows, ensure_ascii=False)
+        payload["frequency"] = "；".join(row["frequency"] for row in rows if row["frequency"])
+        payload["period"] = "；".join(row["period"] for row in rows if row["period"])
+    return payload
+
+
+def frequency_period_rows_from_raw(raw: str) -> list[dict[str, str]]:
+    try:
+        rows = json.loads(raw or "[]")
+    except json.JSONDecodeError:
+        return []
+    clean_rows = []
+    if not isinstance(rows, list):
+        return []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        frequency = str(row.get("frequency") or "").strip()
+        period = str(row.get("period") or "").strip()
+        if frequency or period:
+            clean_rows.append({"frequency": frequency, "period": period})
+    return clean_rows
+
+
+def frequency_period_rows(fields: dict[str, Any]) -> list[dict[str, str]]:
+    rows = frequency_period_rows_from_raw(str(fields.get("frequency_period_rows") or "[]"))
+    if rows:
+        return rows
+    frequency_items = [item.strip() for item in str(fields.get("frequency") or "").split("；") if item.strip()]
+    period_items = [item.strip() for item in str(fields.get("period") or "").split("；") if item.strip()]
+    count = max(len(frequency_items), len(period_items))
+    return [
+        {
+            "frequency": frequency_items[index] if index < len(frequency_items) else "",
+            "period": period_items[index] if index < len(period_items) else "",
+        }
+        for index in range(count)
+    ]
+
+
+def frequency_period_text(fields: dict[str, Any]) -> str:
+    rows = frequency_period_rows(fields)
+    if not rows:
+        return "未填写"
+    return "\n".join(f"{index}. 频率：{row['frequency'] or '未填写'}；时段：{row['period'] or '未填写'}" for index, row in enumerate(rows, 1))
+
+
+def frequency_period_markdown(fields: dict[str, Any]) -> list[str]:
+    rows = frequency_period_rows(fields)
+    if not rows:
+        return ["未填写"]
+    lines = ["| 序号 | 频率 | 时段 |", "|:---:|:---:|:---:|"]
+    for index, row in enumerate(rows, 1):
+        frequency = str(row["frequency"] or "未填写").replace("|", "\\|")
+        period = str(row["period"] or "未填写").replace("|", "\\|")
+        lines.append(f"| {index} | {frequency} | {period} |")
+    return lines
+
+
+def process_record_image_items(fields: dict[str, Any]) -> list[dict[str, Any]]:
+    html = fields.get("process_record") or ""
+    items = []
+    for tag in re.findall(r"<img[^>]*>", html, flags=re.I):
+        src_match = re.search(r"src=[\"']([^\"']+)[\"']", tag, flags=re.I)
+        if not src_match:
+            continue
+        src = src_match.group(1)
+        if not (src.startswith("data:image/") or src.startswith("/process-images/")):
+            continue
+        width = 360
+        style_match = re.search(r"width\s*:\s*(\d+)px", tag, flags=re.I)
+        attr_match = re.search(r"\swidth=[\"']?(\d+)", tag, flags=re.I)
+        if style_match:
+            width = int(style_match.group(1))
+        elif attr_match:
+            width = int(attr_match.group(1))
+        items.append({"src": src, "width": max(120, min(width, 760))})
+    return items
+
+
+def process_record_images_from_fields(fields: dict[str, Any]) -> list[str]:
+    return [item["src"] for item in process_record_image_items(fields)]
+
+
+def store_data_image(data_url: str, prefix: str = "process") -> str | None:
+    parsed = parse_data_image(data_url, 1)
+    if not parsed:
+        return None
+    _, image_type, data = parsed
+    suffix = ".jpg" if image_type == "jpg" else ".png"
+    stored_name = f"{prefix}_{uuid.uuid4().hex}{suffix}"
+    target = PROCESS_IMAGES_DIR / stored_name
+    PROCESS_IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+    return f"/process-images/{stored_name}"
+
+
+def migrate_process_record_images(conn: sqlite3.Connection) -> None:
+    rows = conn.execute("SELECT id, fields_json FROM logs WHERE fields_json LIKE ?", ("%data:image/%",)).fetchall()
+    for row in rows:
+        try:
+            fields = json.loads(row["fields_json"])
+        except json.JSONDecodeError:
+            continue
+        html = fields.get("process_record") or ""
+        if "data:image/" not in html:
+            continue
+
+        def replace_src(match: re.Match[str]) -> str:
+            quote_char = match.group(1)
+            data_url = match.group(2)
+            url = store_data_image(data_url, prefix=f"log{row['id']}")
+            if not url:
+                return match.group(0)
+            return f"src={quote_char}{url}{quote_char}"
+
+        new_html = re.sub(r"src=([\"'])(data:image/[^\"']+)\1", replace_src, html)
+        if new_html != html:
+            fields["process_record"] = new_html
+            conn.execute("UPDATE logs SET fields_json = ? WHERE id = ?", (json.dumps(fields, ensure_ascii=False), row["id"]))
+
+
+def html_to_text(value: str) -> str:
+    text = re.sub(r"<\s*br\s*/?\s*>", "\n", value or "", flags=re.I)
+    text = re.sub(r"</\s*(div|p)\s*>", "\n", text, flags=re.I)
+    text = re.sub(r"<img[^>]*>", "", text, flags=re.I)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = text.replace("&nbsp;", " ")
+    return "\n".join(line.strip() for line in text.splitlines() if line.strip()) or "未填写"
+
+
+def sanitize_process_record_html(value: str) -> str:
+    html = value or ""
+    html = re.sub(r"<\s*script[^>]*>.*?<\s*/\s*script\s*>", "", html, flags=re.I | re.S)
+    html = re.sub(r"\son\w+\s*=\s*(['\"]).*?\1", "", html, flags=re.I | re.S)
+    html = re.sub(r"\son\w+\s*=\s*[^\s>]+", "", html, flags=re.I)
+    html = re.sub(r"javascript:", "", html, flags=re.I)
+    return html
+
+
+def field_text(fields: dict[str, Any], name: str) -> str:
+    value = fields.get(name) or ""
+    if name == "process_record":
+        return html_to_text(value)
+    return value or "未填写"
+
+
+def title_from(log_type: str, fields: dict[str, str]) -> str:
+    purpose = fields.get("purpose", "").strip()
+    date_text = fields.get("flight_date") or fields.get("date") or "未填日期"
+    label = LOG_TYPES[log_type]["label"]
+    return f"{date_text} - {purpose or label}"
+
+
+def get_log_for_action(log_id: int) -> dict[str, Any]:
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM logs WHERE id = ?", (log_id,)).fetchone()
+    log = row_to_log(row)
+    if not log:
+        raise HTTPException(status_code=404, detail="日志不存在")
+    return log
+
+
+def log_with_names(log_id: int) -> dict[str, Any]:
+    with get_db() as conn:
+        row = conn.execute(
+            """
+            SELECT logs.*, owner.name AS owner_name, creator.name AS creator_name
+            FROM logs
+            JOIN users owner ON owner.id = logs.owner_id
+            JOIN users creator ON creator.id = logs.creator_id
+            WHERE logs.id = ?
+            """,
+            (log_id,),
+        ).fetchone()
+    log = row_to_log(row)
+    if not log:
+        raise HTTPException(status_code=404, detail="日志不存在")
+    log["owner_name"] = row["owner_name"]
+    log["creator_name"] = row["creator_name"]
+    return log
+
+
+def comments_for_log(log_id: int) -> list[dict[str, Any]]:
+    with get_db() as conn:
+        comment_rows = conn.execute(
+            """
+            SELECT comments.*, author.name AS author_name, mentioned.name AS mention_name
+            FROM comments
+            JOIN users author ON author.id = comments.author_id
+            LEFT JOIN users mentioned ON mentioned.id = comments.mention_user_id
+            WHERE comments.log_id = ?
+            ORDER BY comments.created_at ASC, comments.id ASC
+            """,
+            (log_id,),
+        ).fetchall()
+        attachment_rows = conn.execute(
+            """
+            SELECT comment_attachments.*
+            FROM comment_attachments
+            JOIN comments ON comments.id = comment_attachments.comment_id
+            WHERE comments.log_id = ?
+            ORDER BY comment_attachments.id ASC
+            """,
+            (log_id,),
+        ).fetchall()
+
+    comments_by_id = {row["id"]: row_to_comment(row) for row in comment_rows}
+    roots: list[dict[str, Any]] = []
+    for attachment in attachment_rows:
+        comment = comments_by_id.get(attachment["comment_id"])
+        if comment:
+            comment["attachments"].append(dict(attachment))
+    for comment in comments_by_id.values():
+        parent_id = comment["parent_id"]
+        if parent_id and parent_id in comments_by_id:
+            comments_by_id[parent_id]["replies"].append(comment)
+        else:
+            roots.append(comment)
+    return roots
+
+
+def mark_comment_permissions(comments: list[dict[str, Any]], user: dict[str, Any]) -> None:
+    for comment in comments:
+        comment["can_delete"] = can_delete_comment(user, comment)
+        for reply in comment["replies"]:
+            reply["can_delete"] = can_delete_comment(user, reply)
+
+
+async def create_comment_from_request(request: Request, log_id: int, parent_id: int | None = None) -> None:
+    user = current_user(request)
+    if not can_comment(user):
+        raise HTTPException(status_code=403, detail="Agent 只读，不能发表评论")
+    get_log_for_action(log_id)
+    form = await request.form()
+    content = str(form.get("content") or "").strip()
+    if not content:
+        raise HTTPException(status_code=400, detail="评论内容不能为空")
+    mention_raw = str(form.get("mention_user_id") or "").strip()
+    mention_user_id = int(mention_raw) if mention_raw else None
+    if parent_id:
+        with get_db() as conn:
+            parent = conn.execute("SELECT id FROM comments WHERE id = ? AND log_id = ?", (parent_id, log_id)).fetchone()
+        if not parent:
+            raise HTTPException(status_code=404, detail="父评论不存在")
+    timestamp = now_text()
+    with get_db() as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO comments (log_id, parent_id, author_id, content, mention_user_id, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (log_id, parent_id, user["id"], content, mention_user_id, timestamp),
+        )
+        comment_id = cursor.lastrowid
+
+    upload = form.get("attachment")
+    if upload is not None and getattr(upload, "filename", ""):
+        original_name = Path(upload.filename).name
+        suffix = Path(original_name).suffix
+        stored_name = f"{comment_id}_{uuid.uuid4().hex}{suffix}"
+        target = COMMENT_ATTACHMENTS_DIR / stored_name
+        with target.open("wb") as file_obj:
+            shutil.copyfileobj(upload.file, file_obj)
+        with get_db() as conn:
+            conn.execute(
+                """
+                INSERT INTO comment_attachments (comment_id, original_name, stored_name, size, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (comment_id, original_name, stored_name, target.stat().st_size, timestamp),
+            )
+
+
+def descendant_comment_ids(conn: sqlite3.Connection, comment_id: int) -> list[int]:
+    ids = [comment_id]
+    children = conn.execute("SELECT id FROM comments WHERE parent_id = ?", (comment_id,)).fetchall()
+    for child in children:
+        ids.extend(descendant_comment_ids(conn, child["id"]))
+    return ids
+
+
+def delete_comment_tree(comment_id: int) -> None:
+    with get_db() as conn:
+        ids = descendant_comment_ids(conn, comment_id)
+        placeholders = ",".join("?" for _ in ids)
+        attachments = conn.execute(
+            f"SELECT stored_name FROM comment_attachments WHERE comment_id IN ({placeholders})",
+            ids,
+        ).fetchall()
+        conn.execute(f"DELETE FROM comment_attachments WHERE comment_id IN ({placeholders})", ids)
+        conn.execute(f"DELETE FROM comments WHERE id IN ({placeholders})", ids)
+    for attachment in attachments:
+        path = COMMENT_ATTACHMENTS_DIR / attachment["stored_name"]
+        if path.exists():
+            path.unlink()
+
+
+def export_filename(log: dict[str, Any], suffix: str) -> str:
+    keep = []
+    for char in log["title"]:
+        keep.append(char if char.isalnum() or char in "-_（）() " else "_")
+    stem = "".join(keep).strip()[:80] or f"日志_{log['id']}"
+    return f"{stem}.{suffix}"
+
+
+def export_sections(log: dict[str, Any]) -> list[tuple[str, list[tuple[str, str]]]]:
+    sections: list[tuple[str, list[tuple[str, str]]]] = [
+        (
+            "基本信息",
+            [
+                ("日志类型", log["type_label"]),
+                ("创建人", log["creator_name"]),
+                ("负责人", log["owner_name"]),
+                ("创建时间", log["created_at"]),
+                ("更新时间", log["updated_at"]),
+            ],
+        )
+    ]
+    config = LOG_TYPES[log["log_type"]]
+    for title, fields in [("简报信息", config["brief"]), ("补充信息", config["optional"])]:
+        rows = []
+        for name, label, _ in fields:
+            if log["log_type"] == "sound_wave" and name in {"frequency", "period"}:
+                continue
+            if name == "process_record":
+                value = field_text(log["fields"], name)
+            else:
+                value = log["fields"].get(name) or "未填写"
+            rows.append((label, value))
+        sections.append((title, rows))
+    return sections
+
+
+def template_rows(log: dict[str, Any]) -> list[tuple[str, str]]:
+    fields = log["fields"]
+    if log["log_type"] == "uav":
+        before = (
+            f"试验目的：{fields.get('purpose') or '未填写'}\n"
+            f"飞行气象环境条件：{fields.get('weather_environment') or '未填写'}\n"
+            f"起飞/降落时间：{fields.get('takeoff_time') or '未填写'} - {fields.get('landing_time') or '未填写'}"
+        )
+        method = (
+            f"是否作业：{fields.get('operation_done') or '未填写'}\n"
+            f"作业手段：{fields.get('operation_method') or '未填写'}\n"
+            f"作业情况：{fields.get('operation_status') or '未填写'}\n"
+            f"作业时间：{fields.get('operation_start_time') or '未填写'} - {fields.get('operation_end_time') or '未填写'}"
+        )
+        process = (
+            f"过程记录：{field_text(fields, 'process_record')}\n"
+            f"云底高度：{fields.get('cloud_base_height') or '未填写'}；0℃层高度：{fields.get('zero_degree_height') or '未填写'}；是否入云：{fields.get('entered_cloud') or '未填写'}"
+        )
+        summary = f"初步结果：{fields.get('initial_result') or '未填写'}\n飞行复盘：{fields.get('review') or '未填写'}"
+    else:
+        before = (
+            f"试验目的：{fields.get('purpose') or '未填写'}\n"
+            f"作业天气类型：{fields.get('weather_type') or '未填写'}\n"
+            f"观测情况：{fields.get('observation_status') or '未填写'}"
+        )
+        method = (
+            f"作业情况：{fields.get('operation_status') or '未填写'}\n"
+            f"频率/时段：\n{frequency_period_text(fields)}\n"
+            f"@1m声压级：{fields.get('sound_pressure_1m') or '未填写'}"
+        )
+        process = (
+            f"过程记录：{field_text(fields, 'process_record')}\n"
+            f"作业前云底高度：{fields.get('cloud_base_height_before') or '未填写'}；云层厚度：{fields.get('cloud_thickness') or '未填写'}；地面风速：{fields.get('ground_wind_speed') or '未填写'}"
+        )
+        summary = f"初步结果：{fields.get('initial_result') or '未填写'}\n试验复盘：{fields.get('review') or '未填写'}"
+    return [
+        ("1、作业前的情况", before),
+        ("2、作业信息", method),
+        ("3、作业过程记录", process),
+        ("4、总结/遇到的问题及改进方案", summary),
+    ]
+
+
+def markdown_export(log: dict[str, Any]) -> str:
+    lines = [f"# {log['title']}", ""]
+    for section_title, rows in export_sections(log):
+        lines.extend([f"## {section_title}", ""])
+        for label, value in rows:
+            lines.append(f"- **{label}**：{value}")
+        lines.append("")
+    lines.extend(["## 日志正文", ""])
+    for title, text in template_rows(log):
+        lines.extend([f"### {title}", ""])
+        if log["log_type"] == "sound_wave" and title == "2、作业信息":
+            fields = log["fields"]
+            lines.extend(
+                [
+                    f"作业情况：{fields.get('operation_status') or '未填写'}",
+                    "",
+                    "频率/时段：",
+                    "",
+                    *frequency_period_markdown(fields),
+                    "",
+                    f"@1m声压级：{fields.get('sound_pressure_1m') or '未填写'}",
+                    "",
+                ]
+            )
+        else:
+            lines.extend([text, ""])
+    images = process_record_images_from_fields(log["fields"])
+    if images:
+        lines.append("### 过程记录图片")
+        lines.append("")
+        for index, image_src in enumerate(images, 1):
+            lines.append(f"![过程记录图片{index}]({image_src})")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def docx_paragraph(text: str, style: str | None = None) -> str:
+    style_xml = f'<w:pStyle w:val="{style}"/>' if style else ""
+    runs = []
+    parts = str(text).split("\n")
+    for index, part in enumerate(parts):
+        if index:
+            runs.append("<w:r><w:br/></w:r>")
+        runs.append(f"<w:r><w:t>{escape(part)}</w:t></w:r>")
+    return f"<w:p><w:pPr>{style_xml}</w:pPr>{''.join(runs)}</w:p>"
+
+
+def docx_cell(content: str, grid_span: int | None = None, shade: str | None = None, bold: bool = False, align: str | None = None) -> str:
+    span_xml = f'<w:gridSpan w:val="{grid_span}"/>' if grid_span else ""
+    shade_xml = f'<w:shd w:fill="{shade}"/>' if shade else ""
+    bold_xml = "<w:b/>" if bold else ""
+    paragraphs = []
+    for line in str(content).split("\n") or [""]:
+        align_xml = f'<w:jc w:val="{align}"/>' if align else ""
+        paragraphs.append(f"<w:p><w:pPr>{align_xml}</w:pPr><w:r><w:rPr>{bold_xml}</w:rPr><w:t>{escape(line)}</w:t></w:r></w:p>")
+    return f"<w:tc><w:tcPr><w:tcW w:w=\"4680\" w:type=\"dxa\"/>{span_xml}{shade_xml}</w:tcPr>{''.join(paragraphs)}</w:tc>"
+
+
+def docx_image_paragraph(rid: str, width: int = 4200000, height: int = 2600000) -> str:
+    return f"""
+<w:p><w:r><w:drawing>
+<wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">
+<wp:extent cx="{width}" cy="{height}"/><wp:docPr id="1" name="过程记录图片"/>
+<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">
+<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+<pic:nvPicPr><pic:cNvPr id="0" name="image"/><pic:cNvPicPr/></pic:nvPicPr>
+<pic:blipFill><a:blip xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>
+<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{width}" cy="{height}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>
+</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"""
+
+
+def parse_data_image(data_url: str, index: int) -> tuple[str, str, bytes] | None:
+    if "," not in data_url or not data_url.startswith("data:image/"):
+        return None
+    header, encoded = data_url.split(",", 1)
+    image_type = header.split(";")[0].split("/")[-1].lower()
+    if image_type == "jpeg":
+        image_type = "jpg"
+    if image_type not in {"png", "jpg"}:
+        return None
+    try:
+        data = base64.b64decode(encoded)
+    except Exception:
+        return None
+    return f"image{index}.{image_type}", image_type, data
+
+
+def image_part_from_src(src: str, index: int) -> tuple[str, str, bytes] | None:
+    if src.startswith("data:image/"):
+        return parse_data_image(src, index)
+    if src.startswith("/process-images/"):
+        stored_name = Path(src.split("/process-images/", 1)[1]).name
+        path = PROCESS_IMAGES_DIR / stored_name
+        if not path.exists():
+            return None
+        suffix = path.suffix.lower().lstrip(".")
+        image_type = "jpg" if suffix in {"jpg", "jpeg"} else "png" if suffix == "png" else ""
+        if image_type not in {"png", "jpg"}:
+            return None
+        return f"image{index}.{image_type}", image_type, path.read_bytes()
+    return None
+
+
+def docx_export(log: dict[str, Any]) -> bytes:
+    rows = []
+    rows.append(f"<w:tr>{docx_cell(log['type_label'], grid_span=3, shade='DDEFEA', bold=True, align='center')}</w:tr>")
+    date_text = log["fields"].get("flight_date") or log["fields"].get("date") or "未填写"
+    weather = log["fields"].get("weather_environment") or log["fields"].get("weather_type") or "未填写"
+    rows.append(
+        "<w:tr>"
+        + docx_cell(f"填表人：{log['creator_name']}")
+        + docx_cell(f"日期：{date_text}")
+        + docx_cell(f"天气：{weather}")
+        + "</w:tr>"
+    )
+    image_xml = ""
+    image_parts = []
+    for index, image_item in enumerate(process_record_image_items(log["fields"]), 1):
+        parsed = image_part_from_src(image_item["src"], index)
+        if parsed:
+            name, image_type, data = parsed
+            rid = f"rId{index + 1}"
+            image_parts.append((name, image_type, data, rid))
+            width = int(image_item["width"] * 9525)
+            height = int(width * 0.62)
+            image_xml += docx_image_paragraph(rid, width=width, height=height)
+    for title, text in template_rows(log):
+        if log["log_type"] == "sound_wave" and title == "2、作业信息":
+            fields = log["fields"]
+            operation_status = fields.get("operation_status") or "未填写"
+            sound_pressure = fields.get("sound_pressure_1m") or "未填写"
+            method_intro = f"{title}：\n作业情况：{operation_status}\n频率/时段："
+            rows.append(f"<w:tr>{docx_cell(method_intro, grid_span=3)}</w:tr>")
+            rows.append(
+                "<w:tr>"
+                + docx_cell("序号", shade="EEF6F3", bold=True, align="center")
+                + docx_cell("频率", shade="EEF6F3", bold=True, align="center")
+                + docx_cell("时段", shade="EEF6F3", bold=True, align="center")
+                + "</w:tr>"
+            )
+            fp_rows = frequency_period_rows(fields)
+            if fp_rows:
+                for index, fp_row in enumerate(fp_rows, 1):
+                    shade = "FAFCFC" if index % 2 == 0 else None
+                    rows.append(
+                        "<w:tr>"
+                        + docx_cell(str(index), shade=shade, align="center")
+                        + docx_cell(fp_row["frequency"] or "未填写", shade=shade, align="center")
+                        + docx_cell(fp_row["period"] or "未填写", shade=shade, align="center")
+                        + "</w:tr>"
+                    )
+            else:
+                rows.append(
+                    "<w:tr>"
+                    + docx_cell("1", align="center")
+                    + docx_cell("未填写", align="center")
+                    + docx_cell("未填写", align="center")
+                    + "</w:tr>"
+                )
+            rows.append(f"<w:tr>{docx_cell(f'@1m声压级：{sound_pressure}', grid_span=3)}</w:tr>")
+            continue
+        content = f"{title}：\n{text}"
+        if title.startswith("3、") and image_xml:
+            cell = docx_cell(content, grid_span=3)[:-7] + image_xml + "</w:tc>"
+        else:
+            cell = docx_cell(content, grid_span=3)
+        rows.append(f"<w:tr>{cell}</w:tr>")
+    table_xml = (
+        '<w:tbl><w:tblPr><w:tblW w:w="9360" w:type="dxa"/>'
+        '<w:tblBorders><w:top w:val="single" w:sz="8"/><w:left w:val="single" w:sz="8"/>'
+        '<w:bottom w:val="single" w:sz="8"/><w:right w:val="single" w:sz="8"/>'
+        '<w:insideH w:val="single" w:sz="4"/><w:insideV w:val="single" w:sz="4"/></w:tblBorders></w:tblPr>'
+        '<w:tblGrid><w:gridCol w:w="3120"/><w:gridCol w:w="3120"/><w:gridCol w:w="3120"/></w:tblGrid>'
+        + "".join(rows)
+        + "</w:tbl>"
+    )
+    document_xml = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    {table_xml}
+    <w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>
+  </w:body>
+</w:document>"""
+    image_defaults = "\n".join(
+        f'<Default Extension="{image_type}" ContentType="image/{"jpeg" if image_type == "jpg" else image_type}"/>'
+        for image_type in sorted({image_type for _, image_type, _, _ in image_parts})
+    )
+    content_types = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  IMAGE_DEFAULTS
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>""".replace("  IMAGE_DEFAULTS", image_defaults)
+    image_rels = "\n".join(
+        f'<Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/{name}"/>'
+        for name, _, _, rid in image_parts
+    )
+    rels = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"""
+    doc_rels = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+{image_rels}
+</Relationships>"""
+    stream = BytesIO()
+    with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", content_types)
+        archive.writestr("_rels/.rels", rels)
+        archive.writestr("word/document.xml", document_xml)
+        if image_parts:
+            archive.writestr("word/_rels/document.xml.rels", doc_rels)
+        for name, _, data, _ in image_parts:
+            archive.writestr(f"word/media/{name}", data)
+    return stream.getvalue()
+
+
+def attachment_response(content: bytes | str, filename: str, media_type: str) -> Response:
+    encoded = quote(filename)
+    headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{encoded}"}
+    return Response(content=content, media_type=media_type, headers=headers)
+
+
+@app.get("/", response_class=HTMLResponse)
+def index(request: Request) -> HTMLResponse:
+    user = current_user(request)
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT logs.*, users.name AS owner_name
+            FROM logs
+            JOIN users ON users.id = logs.owner_id
+            ORDER BY logs.updated_at DESC, logs.id DESC
+            """
+        ).fetchall()
+    logs = [row_to_log(row) | {"owner_name": row["owner_name"]} for row in rows]
+    return templates.TemplateResponse(request, "index.html", context(request, {"logs": logs, "can_create": user["role"] != "agent"}))
+
+
+@app.get("/logs/new", response_class=HTMLResponse)
+def new_log(request: Request, log_type: str = "uav") -> HTMLResponse:
+    user = current_user(request)
+    if user["role"] == "agent":
+        raise HTTPException(status_code=403, detail="Agent 只读，不能创建日志")
+    if log_type not in LOG_TYPES:
+        raise HTTPException(status_code=404, detail="日志类型不存在")
+    return templates.TemplateResponse(
+        request,
+        "form.html",
+        context(
+            request,
+            {
+                "mode": "new",
+                "log_type": log_type,
+                "log_config": LOG_TYPES[log_type],
+                "fields": fields_for(log_type),
+                "values": {},
+                "errors": [],
+                "owner_id": user["id"],
+            },
+        ),
+    )
+
+
+@app.post("/logs/new", response_class=HTMLResponse)
+async def create_log(request: Request, log_type: str = "uav") -> Any:
+    user = current_user(request)
+    if user["role"] == "agent":
+        raise HTTPException(status_code=403, detail="Agent 只读，不能创建日志")
+    if log_type not in LOG_TYPES:
+        raise HTTPException(status_code=404, detail="日志类型不存在")
+    form = parse_form_body(await request.body())
+    errors = validate_log_form(log_type, form)
+    owner_id = int(form.get("owner_id") or user["id"])
+    if errors:
+        return templates.TemplateResponse(
+            request,
+            "form.html",
+            context(
+                request,
+                {
+                    "mode": "new",
+                    "log_type": log_type,
+                    "log_config": LOG_TYPES[log_type],
+                    "fields": fields_for(log_type),
+                    "values": form,
+                    "errors": errors,
+                    "owner_id": owner_id,
+                },
+            ),
+            status_code=400,
+        )
+    fields = build_log_payload(log_type, form)
+    timestamp = now_text()
+    with get_db() as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO logs (log_type, title, creator_id, owner_id, fields_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (log_type, title_from(log_type, fields), user["id"], owner_id, json.dumps(fields, ensure_ascii=False), timestamp, timestamp),
+        )
+        log_id = cursor.lastrowid
+    return RedirectResponse(f"/logs/{log_id}?user_id={user['id']}", status_code=303)
+
+
+@app.post("/logs/{log_id}/delete")
+def delete_log(request: Request, log_id: int) -> RedirectResponse:
+    user = current_user(request)
+    log = get_log_for_action(log_id)
+    if not can_edit(user, log):
+        raise HTTPException(status_code=403, detail="没有删除该日志的权限")
+    with get_db() as conn:
+        attachments = conn.execute(
+            """
+            SELECT comment_attachments.stored_name
+            FROM comment_attachments
+            JOIN comments ON comments.id = comment_attachments.comment_id
+            WHERE comments.log_id = ?
+            """,
+            (log_id,),
+        ).fetchall()
+        conn.execute(
+            """
+            DELETE FROM comment_attachments
+            WHERE comment_id IN (SELECT id FROM comments WHERE log_id = ?)
+            """,
+            (log_id,),
+        )
+        conn.execute("DELETE FROM comments WHERE log_id = ?", (log_id,))
+        conn.execute("DELETE FROM logs WHERE id = ?", (log_id,))
+    for attachment in attachments:
+        path = COMMENT_ATTACHMENTS_DIR / attachment["stored_name"]
+        if path.exists():
+            path.unlink()
+    return RedirectResponse(f"/?user_id={user['id']}", status_code=303)
+
+
+@app.post("/logs/{log_id}/comments")
+async def create_comment(request: Request, log_id: int) -> RedirectResponse:
+    user = current_user(request)
+    await create_comment_from_request(request, log_id)
+    return RedirectResponse(f"/logs/{log_id}?user_id={user['id']}#comments", status_code=303)
+
+
+@app.post("/logs/{log_id}/comments/{comment_id}/reply")
+async def create_reply(request: Request, log_id: int, comment_id: int) -> RedirectResponse:
+    user = current_user(request)
+    await create_comment_from_request(request, log_id, parent_id=comment_id)
+    return RedirectResponse(f"/logs/{log_id}?user_id={user['id']}#comments", status_code=303)
+
+
+@app.post("/logs/{log_id}/comments/{comment_id}/delete")
+def delete_comment(request: Request, log_id: int, comment_id: int) -> RedirectResponse:
+    user = current_user(request)
+    get_log_for_action(log_id)
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM comments WHERE id = ? AND log_id = ?", (comment_id, log_id)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="评论不存在")
+    comment = dict(row)
+    if not can_delete_comment(user, comment):
+        raise HTTPException(status_code=403, detail="没有删除该评论的权限")
+    delete_comment_tree(comment_id)
+    return RedirectResponse(f"/logs/{log_id}?user_id={user['id']}#comments", status_code=303)
+
+
+@app.post("/uploads/process-image")
+async def upload_process_image(request: Request) -> JSONResponse:
+    user = current_user(request)
+    if user["role"] == "agent":
+        raise HTTPException(status_code=403, detail="Agent 只读，不能上传图片")
+    form = await request.form()
+    upload = form.get("image")
+    if upload is None or not getattr(upload, "filename", ""):
+        raise HTTPException(status_code=400, detail="缺少图片文件")
+    content_type = getattr(upload, "content_type", "") or ""
+    if not content_type.startswith("image/"):
+        raise HTTPException(status_code=400, detail="只允许上传图片")
+    original_name = Path(upload.filename).name
+    suffix = Path(original_name).suffix.lower()
+    if suffix not in {".png", ".jpg", ".jpeg"}:
+        suffix = ".png" if content_type == "image/png" else ".jpg"
+    stored_name = f"{uuid.uuid4().hex}{suffix}"
+    target = PROCESS_IMAGES_DIR / stored_name
+    with target.open("wb") as file_obj:
+        shutil.copyfileobj(upload.file, file_obj)
+    return JSONResponse({"url": f"/process-images/{stored_name}"})
+
+
+@app.get("/logs/{log_id}/export.md")
+def export_log_markdown(log_id: int) -> Response:
+    log = log_with_names(log_id)
+    filename = export_filename(log, "md")
+    return attachment_response(markdown_export(log), filename, "text/markdown; charset=utf-8")
+
+
+@app.get("/logs/{log_id}/export.docx")
+def export_log_docx(log_id: int) -> Response:
+    log = log_with_names(log_id)
+    filename = export_filename(log, "docx")
+    return attachment_response(
+        docx_export(log),
+        filename,
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    )
+
+
+@app.get("/logs/{log_id}", response_class=HTMLResponse)
+def show_log(request: Request, log_id: int) -> HTMLResponse:
+    user = current_user(request)
+    log = log_with_names(log_id)
+    comments = comments_for_log(log_id)
+    mark_comment_permissions(comments, user)
+    return templates.TemplateResponse(
+        request,
+        "detail.html",
+        context(
+            request,
+            {
+                "log": log,
+                "editable": can_edit(user, log),
+                "commentable": can_comment(user),
+                "comments": comments,
+                "process_record_images": process_record_images_from_fields(log["fields"]),
+            },
+        ),
+    )
+
+
+@app.get("/logs/{log_id}/edit", response_class=HTMLResponse)
+def edit_log(request: Request, log_id: int) -> HTMLResponse:
+    user = current_user(request)
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM logs WHERE id = ?", (log_id,)).fetchone()
+    log = row_to_log(row)
+    if not log:
+        raise HTTPException(status_code=404, detail="日志不存在")
+    if not can_edit(user, log):
+        raise HTTPException(status_code=403, detail="没有修改该日志的权限")
+    return templates.TemplateResponse(
+        request,
+        "form.html",
+        context(
+            request,
+            {
+                "mode": "edit",
+                "log": log,
+                "log_type": log["log_type"],
+                "log_config": LOG_TYPES[log["log_type"]],
+                "fields": fields_for(log["log_type"]),
+                "values": log["fields"],
+                "errors": [],
+                "owner_id": log["owner_id"],
+            },
+        ),
+    )
+
+
+@app.post("/logs/{log_id}/edit", response_class=HTMLResponse)
+async def update_log(request: Request, log_id: int) -> Any:
+    user = current_user(request)
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM logs WHERE id = ?", (log_id,)).fetchone()
+    log = row_to_log(row)
+    if not log:
+        raise HTTPException(status_code=404, detail="日志不存在")
+    if not can_edit(user, log):
+        raise HTTPException(status_code=403, detail="没有修改该日志的权限")
+    form = parse_form_body(await request.body())
+    errors = validate_log_form(log["log_type"], form)
+    owner_id = int(form.get("owner_id") or log["owner_id"])
+    if errors:
+        return templates.TemplateResponse(
+            request,
+            "form.html",
+            context(
+                request,
+                {
+                    "mode": "edit",
+                    "log": log,
+                    "log_type": log["log_type"],
+                    "log_config": LOG_TYPES[log["log_type"]],
+                    "fields": fields_for(log["log_type"]),
+                    "values": form,
+                    "errors": errors,
+                    "owner_id": owner_id,
+                },
+            ),
+            status_code=400,
+        )
+    fields = build_log_payload(log["log_type"], form)
+    with get_db() as conn:
+        conn.execute(
+            """
+            UPDATE logs
+            SET title = ?, owner_id = ?, fields_json = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (title_from(log["log_type"], fields), owner_id, json.dumps(fields, ensure_ascii=False), now_text(), log_id),
+        )
+    return RedirectResponse(f"/logs/{log_id}?user_id={user['id']}", status_code=303)
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}

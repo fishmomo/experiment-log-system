@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}试验日志记录系统{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', path='styles.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-main">
+      <a class="brand" href="/?{{ query_user }}">
+        <span class="brand-mark">试</span>
+        <span>试验日志记录系统</span>
+      </a>
+      <nav class="primary-nav" aria-label="主导航">
+        <a class="is-active" href="/?{{ query_user }}">日志台账</a>
+        <span>数据文件</span>
+        <span>公告栏</span>
+      </nav>
+      <span class="stage">日志主流程</span>
+    </div>
+    <div class="topbar-right">
+      <form class="user-switcher" method="get" action="/">
+        <label for="user_id">当前角色</label>
+        <select id="user_id" name="user_id" onchange="this.form.submit()">
+          {% for item in users %}
+            <option value="{{ item.id }}" {% if item.id == user.id %}selected{% endif %}>
+              {{ item.name }} · {{ item.role }}
+            </option>
+          {% endfor %}
+        </select>
+      </form>
+      <div class="topbar-tools">
+        <button class="topbar-tool" type="button" data-panel-toggle="settings" aria-expanded="false">设置</button>
+        <button class="topbar-tool" type="button" data-panel-toggle="help" aria-expanded="false">帮助？</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="assist-panel settings-panel" data-panel="settings" hidden>
+    <div class="assist-panel-head">
+      <strong>设置</strong>
+      <button type="button" data-panel-close>关闭</button>
+    </div>
+    <div class="setting-row">
+      <span>整体字体</span>
+      <div class="segmented-control" role="group" aria-label="整体字体大小">
+        <button type="button" data-font-size="small">小</button>
+        <button type="button" data-font-size="medium">中</button>
+        <button type="button" data-font-size="large">大</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="assist-panel help-panel" data-panel="help" hidden>
+    <div class="assist-panel-head">
+      <strong>帮助</strong>
+      <button type="button" data-panel-close>关闭</button>
+    </div>
+    <div class="help-content">
+      <section>
+        <h2>基础使用</h2>
+        <p>在日志台账中查看所有日志，可通过搜索框和日志类型快速筛选记录。</p>
+      </section>
+      <section>
+        <h2>日志功能</h2>
+        <p>支持无人机飞行日志、声波作业日志；详情页可导出 Markdown 和 Word 文件。</p>
+      </section>
+      <section>
+        <h2>过程记录</h2>
+        <p>过程记录支持文字、粘贴图片、图片大小调整、图注和多图网格。</p>
+      </section>
+      <section>
+        <h2>评论协作</h2>
+        <p>评论支持回复、附件和 @用户；评论作者可删除自己的评论，管理员可删除任意评论。</p>
+      </section>
+      <section>
+        <h2>权限与设置</h2>
+        <p>普通用户按权限编辑日志，Agent 为只读角色；设置中可调整整体字体大小。</p>
+      </section>
+    </div>
+  </div>
+
+  <main class="layout">
+    {% block content %}{% endblock %}
+  </main>
+
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const panels = document.querySelectorAll('[data-panel]');
+      const toggles = document.querySelectorAll('[data-panel-toggle]');
+      const fontButtons = document.querySelectorAll('[data-font-size]');
+      const savedFontSize = localStorage.getItem('logSystemFontSize') || 'medium';
+
+      function setFontSize(size) {
+        root.dataset.fontSize = size;
+        localStorage.setItem('logSystemFontSize', size);
+        fontButtons.forEach((button) => {
+          button.classList.toggle('is-selected', button.dataset.fontSize === size);
+        });
+      }
+
+      function closePanels() {
+        panels.forEach((panel) => {
+          panel.hidden = true;
+        });
+        toggles.forEach((button) => {
+          button.setAttribute('aria-expanded', 'false');
+        });
+      }
+
+      setFontSize(savedFontSize);
+
+      toggles.forEach((button) => {
+        button.addEventListener('click', (event) => {
+          event.stopPropagation();
+          const targetPanel = document.querySelector(`[data-panel="${button.dataset.panelToggle}"]`);
+          const willOpen = targetPanel?.hidden;
+          closePanels();
+          if (targetPanel && willOpen) {
+            targetPanel.hidden = false;
+            button.setAttribute('aria-expanded', 'true');
+          }
+        });
+      });
+
+      fontButtons.forEach((button) => {
+        button.addEventListener('click', () => setFontSize(button.dataset.fontSize));
+      });
+
+      document.querySelectorAll('[data-panel-close]').forEach((button) => {
+        button.addEventListener('click', closePanels);
+      });
+
+      document.addEventListener('click', (event) => {
+        if (!event.target.closest('.assist-panel') && !event.target.closest('[data-panel-toggle]')) {
+          closePanels();
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

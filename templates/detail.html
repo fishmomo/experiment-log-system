@@ -1,0 +1,252 @@
+{% extends "base.html" %}
+
+{% block title %}{{ log.title }} - 试验日志记录系统{% endblock %}
+
+{% block content %}
+<section class="page-head compact">
+  <div>
+    <span class="eyebrow">日志档案</span>
+    <h1>{{ log.title }}</h1>
+    <p>{{ log.type_label }} · 创建人 {{ log.creator_name }} · 负责人 {{ log.owner_name }}</p>
+  </div>
+  <div class="actions">
+    <a class="button ghost" href="/?{{ query_user }}">返回列表</a>
+    <a class="button secondary" href="/logs/{{ log.id }}/export.md">导出 Markdown</a>
+    <a class="button secondary" href="/logs/{{ log.id }}/export.docx">导出 Word</a>
+    {% if editable %}
+      <a class="button" href="/logs/{{ log.id }}/edit?{{ query_user }}">编辑日志</a>
+      <form method="post" action="/logs/{{ log.id }}/delete?{{ query_user }}" onsubmit="return confirm('确认删除这条日志？删除后不可恢复。')">
+        <button class="danger-button" type="submit">删除日志</button>
+      </form>
+    {% endif %}
+  </div>
+</section>
+
+<section class="detail-status">
+  <div><span>档案类型</span><strong>{{ log.type_label }}</strong></div>
+  <div><span>负责人</span><strong>{{ log.owner_name }}</strong></div>
+  <div><span>协作状态</span><strong>{% if commentable %}可评论{% else %}只读浏览{% endif %}</strong></div>
+</section>
+
+<section class="meta-grid">
+  <div><span>创建时间</span>{{ log.created_at }}</div>
+  <div><span>更新时间</span>{{ log.updated_at }}</div>
+  <div><span>当前角色</span>{{ user.name }} · {{ user.role }}</div>
+  <div><span>权限</span>{% if editable %}可编辑{% else %}只读{% endif %}</div>
+</section>
+
+<section class="panel detail-grid">
+  <section>
+    <h2>简报信息</h2>
+    {% for name, label, kind in log_types[log.log_type].brief %}
+      {% if name not in wide_fields %}
+        <div class="field-view">
+          <span>{{ label }}</span>
+          <p>{{ log.fields.get(name) or "未填写" }}</p>
+        </div>
+      {% endif %}
+    {% endfor %}
+  </section>
+  <section>
+    <h2>补充信息</h2>
+    {% for name, label, kind in log_types[log.log_type].optional %}
+      {% if name not in wide_fields %}
+        {% if log.log_type == "sound_wave" and name == "period" %}
+        {% elif log.log_type == "sound_wave" and name == "frequency" %}
+          <div class="field-view">
+            <span>频率 / 时段</span>
+            {% set fp_rows = frequency_period_rows(log.fields) %}
+            {% if fp_rows %}
+              <table class="detail-mini-table">
+                <thead>
+                  <tr><th>序号</th><th>频率</th><th>时段</th></tr>
+                </thead>
+                <tbody>
+                  {% for row in fp_rows %}
+                    <tr>
+                      <td>{{ loop.index }}</td>
+                      <td>{{ row.frequency or "未填写" }}</td>
+                      <td>{{ row.period or "未填写" }}</td>
+                    </tr>
+                  {% endfor %}
+                </tbody>
+              </table>
+            {% else %}
+              <p>未填写</p>
+            {% endif %}
+          </div>
+        {% else %}
+        <div class="field-view">
+          <span>{{ label }}</span>
+          <p>{{ log.fields.get(name) or "未填写" }}</p>
+        </div>
+        {% endif %}
+      {% endif %}
+    {% endfor %}
+  </section>
+
+  {% for name, label, kind in log_types[log.log_type].brief %}
+    {% if name in wide_fields %}
+      <section class="detail-wide">
+        <h2>{{ label }}</h2>
+        <div class="field-view {% if name == 'process_record' %}process-gallery{% endif %}">
+          {% if name == "process_record" %}
+            <div class="rich-view">{% if log.fields.get(name) %}{{ log.fields.get(name) | safe }}{% else %}未填写{% endif %}</div>
+          {% else %}
+            <p>{{ log.fields.get(name) or "未填写" }}</p>
+          {% endif %}
+        </div>
+      </section>
+    {% endif %}
+  {% endfor %}
+
+  {% for name, label, kind in log_types[log.log_type].optional %}
+    {% if name in wide_fields %}
+      <section class="detail-wide">
+        <h2>{{ label }}</h2>
+        <div class="field-view {% if name == 'process_record' %}process-gallery{% endif %}">
+          {% if name == "process_record" %}
+            <div class="rich-view">{% if log.fields.get(name) %}{{ log.fields.get(name) | safe }}{% else %}未填写{% endif %}</div>
+          {% else %}
+            <p>{{ log.fields.get(name) or "未填写" }}</p>
+          {% endif %}
+        </div>
+      </section>
+    {% endif %}
+  {% endfor %}
+</section>
+
+<section class="panel comments-panel" id="comments">
+  <div class="section-head">
+    <div>
+      <span class="eyebrow">协作记录</span>
+      <h2>评论</h2>
+      <p>记录沟通、补充说明、附件和 @用户。</p>
+    </div>
+  </div>
+
+  {% if commentable %}
+    <form class="comment-form" method="post" action="/logs/{{ log.id }}/comments?{{ query_user }}" enctype="multipart/form-data">
+      <label>
+        评论内容
+        <textarea name="content" rows="3" required></textarea>
+      </label>
+      <div class="comment-tools">
+        <label>
+          @用户
+          <select name="mention_user_id">
+            <option value="">No mention</option>
+            {% for item in users %}
+              {% if item.id != user.id %}
+                <option value="{{ item.id }}">{{ item.name }}</option>
+              {% endif %}
+            {% endfor %}
+          </select>
+        </label>
+        <label>
+          附件
+          <input type="file" name="attachment">
+        </label>
+      </div>
+      <div class="form-actions inline">
+        <button type="submit">发表评论</button>
+      </div>
+    </form>
+  {% else %}
+    <div class="readonly-note">Agent 只读，不能发表评论或回复。</div>
+  {% endif %}
+
+  <div class="comment-list {% if not comments %}is-empty{% endif %}">
+    {% if comments %}
+      {% for comment in comments %}
+        <article class="comment-item">
+          <header>
+            <strong>{{ comment.author_name }}</strong>
+            <span>{{ comment.created_at }}</span>
+            {% if comment.mention_name %}
+              <em>@{{ comment.mention_name }}</em>
+            {% endif %}
+            {% if comment.can_delete %}
+              <form class="inline-delete" method="post" action="/logs/{{ log.id }}/comments/{{ comment.id }}/delete?{{ query_user }}" onsubmit="return confirm('确认删除这条评论？相关回复和附件也会删除。')">
+                <button class="link-danger" type="submit">删除</button>
+              </form>
+            {% endif %}
+          </header>
+          <p>{{ comment.content }}</p>
+          {% if comment.attachments %}
+            <div class="attachments">
+              {% for attachment in comment.attachments %}
+                <a href="/comment-attachments/{{ attachment.stored_name }}" target="_blank">{{ attachment.original_name }}</a>
+              {% endfor %}
+            </div>
+          {% endif %}
+
+          {% if commentable %}
+            <details class="reply-box">
+              <summary>回复</summary>
+              <form class="comment-form compact" method="post" action="/logs/{{ log.id }}/comments/{{ comment.id }}/reply?{{ query_user }}" enctype="multipart/form-data">
+                <label>
+                  回复内容
+                  <textarea name="content" rows="2" required></textarea>
+                </label>
+                <div class="comment-tools">
+                  <label>
+                    @用户
+                    <select name="mention_user_id">
+                      <option value="">No mention</option>
+                      {% for item in users %}
+                        {% if item.id != user.id %}
+                          <option value="{{ item.id }}">{{ item.name }}</option>
+                        {% endif %}
+                      {% endfor %}
+                    </select>
+                  </label>
+                  <label>
+                    附件
+                    <input type="file" name="attachment">
+                  </label>
+                </div>
+                <button type="submit">提交回复</button>
+              </form>
+            </details>
+          {% endif %}
+
+          {% if comment.replies %}
+            <div class="reply-list">
+              {% for reply in comment.replies %}
+                <article class="comment-item reply-item">
+                  <header>
+                    <strong>{{ reply.author_name }}</strong>
+                    <span>{{ reply.created_at }}</span>
+                    {% if reply.mention_name %}
+                      <em>@{{ reply.mention_name }}</em>
+                    {% endif %}
+                    {% if reply.can_delete %}
+                      <form class="inline-delete" method="post" action="/logs/{{ log.id }}/comments/{{ reply.id }}/delete?{{ query_user }}" onsubmit="return confirm('确认删除这条回复？')">
+                        <button class="link-danger" type="submit">删除</button>
+                      </form>
+                    {% endif %}
+                  </header>
+                  <p>{{ reply.content }}</p>
+                  {% if reply.attachments %}
+                    <div class="attachments">
+                      {% for attachment in reply.attachments %}
+                        <a href="/comment-attachments/{{ attachment.stored_name }}" target="_blank">{{ attachment.original_name }}</a>
+                      {% endfor %}
+                    </div>
+                  {% endif %}
+                </article>
+              {% endfor %}
+            </div>
+          {% endif %}
+        </article>
+      {% endfor %}
+    {% else %}
+      <div class="empty compact-empty">
+        <h2>暂无协作记录</h2>
+        <p>需要补充说明、上传附件或提醒他人时，可以在这里添加评论。</p>
+      </div>
+    {% endif %}
+  </div>
+</section>
+{% endblock %}

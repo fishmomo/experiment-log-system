@@ -1,0 +1,67 @@
+{% if name == "frequency" %}
+  <div class="field-block frequency-period-block">
+    <div class="field-label">频率 / 时段</div>
+    <input type="hidden" name="frequency" value="{{ values.get('frequency', '') }}">
+    <input type="hidden" name="period" value="{{ values.get('period', '') }}">
+    <input type="hidden" name="frequency_period_rows" value='{{ values.get("frequency_period_rows", "[]") }}'>
+    <div class="frequency-table-wrap">
+      <table class="frequency-table">
+        <thead>
+          <tr>
+            <th>序号</th>
+            <th>频率</th>
+            <th>时段</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div class="table-actions">
+      <button type="button" data-frequency-add>新增行</button>
+    </div>
+    <div class="field-hint">支持新增/删除多次作业记录，窗口按 20 行高度设计，更多行可滚动查看。</div>
+  </div>
+{% elif name == "period" %}
+  {# period is edited together with frequency in the table above. #}
+{% elif name == "process_record" %}
+  <div class="field-block">
+    <div class="field-label">{{ label }}</div>
+    <input type="hidden" name="{{ name }}" value="{{ values.get(name, "") | e }}">
+    <div class="rich-toolbar" aria-label="过程记录工具栏">
+      <button type="button" data-command="bold">加粗</button>
+      <button type="button" data-command="insertUnorderedList">列表</button>
+      <button type="button" data-action="caption">图注</button>
+      <button type="button" data-action="grid">多图网格</button>
+    </div>
+    <div class="rich-editor" contenteditable="true" data-rich-field="{{ name }}">{{ values.get(name, "") | safe }}</div>
+    <div class="image-size-tools is-hidden">
+      <span>图片宽度</span>
+      <input type="range" min="120" max="760" step="20" value="360">
+      <button type="button">移除图片</button>
+    </div>
+    <div class="field-hint">可输入文字、粘贴/拖拽图片；点击图片后可调大小、添加图注或整理为网格。</div>
+  </div>
+{% else %}
+  <label {% if name in operation_dependent_fields %}data-operation-dependent="true"{% endif %}>
+    {{ label }}
+    {% if kind == "textarea" %}
+      <textarea name="{{ name }}" rows="4">{{ values.get(name, "") }}</textarea>
+    {% elif kind == "select_operation_method" %}
+      <select name="{{ name }}">
+        <option value="" {% if not values.get(name) %}selected{% endif %}>请选择</option>
+        {% for option in operation_method_options %}
+          <option value="{{ option }}" {% if values.get(name) == option %}selected{% endif %}>{{ option }}</option>
+        {% endfor %}
+      </select>
+    {% elif kind == "select_yes_no" %}
+      <select name="{{ name }}">
+        <option value="" {% if not values.get(name) %}selected{% endif %}>未填写</option>
+        <option value="是" {% if values.get(name) == "是" %}selected{% endif %}>是</option>
+        <option value="否" {% if values.get(name) == "否" %}selected{% endif %}>否</option>
+      </select>
+    {% else %}
+      <input type="{{ kind }}" name="{{ name }}" value="{{ values.get(name, "") }}">
+    {% endif %}
+  </label>
+{% endif %}

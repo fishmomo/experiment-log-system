@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+data/*.db
+data/comment_attachments/
+data/process_images/
+server.*.log
+tmp/

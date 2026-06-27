@@ -1,0 +1,357 @@
+{% extends "base.html" %}
+
+{% block title %}{% if mode == "new" %}新建{% else %}编辑{% endif %}{{ log_config.label }}{% endblock %}
+
+{% block content %}
+<section class="page-head compact">
+  <div>
+    <span class="eyebrow">记录单</span>
+    <h1>{% if mode == "new" %}新建{% else %}编辑{% endif %}{{ log_config.label }}</h1>
+    <p>简报信息为必填，其余字段可选。日志提交后即发布。</p>
+  </div>
+  <a class="button ghost" href="{% if mode == 'edit' %}/logs/{{ log.id }}?{{ query_user }}{% else %}/?{{ query_user }}{% endif %}">返回</a>
+</section>
+
+<section class="form-guide">
+  <div><span>模板</span><strong>{{ log_config.label }}</strong></div>
+  <div><span>必填范围</span><strong>负责人、简报信息</strong></div>
+  <div><span>提交状态</span><strong>{% if mode == "new" %}发布新日志{% else %}保存为最新版{% endif %}</strong></div>
+</section>
+
+{% if errors %}
+  <section class="alert">
+    <strong>需要处理的问题</strong>
+    {% for error in errors %}
+      <div>{{ error }}</div>
+    {% endfor %}
+  </section>
+{% endif %}
+
+<form class="panel form-grid" method="post">
+  <section class="form-section full">
+    <h2>归属信息</h2>
+    <label>
+      负责人
+      <select name="owner_id" required>
+        {% for item in users %}
+          {% if item.role != "agent" %}
+            <option value="{{ item.id }}" {% if item.id == owner_id %}selected{% endif %}>{{ item.name }}</option>
+          {% endif %}
+        {% endfor %}
+      </select>
+    </label>
+  </section>
+
+  <section class="form-section">
+    <h2>简报信息</h2>
+    {% for name, label, kind in log_config.brief %}
+      {% if name not in wide_fields %}
+        {% include "field.html" %}
+      {% endif %}
+    {% endfor %}
+  </section>
+
+  <section class="form-section">
+    <h2>补充信息</h2>
+    {% for name, label, kind in log_config.optional %}
+      {% if name not in wide_fields %}
+        {% include "field.html" %}
+      {% endif %}
+    {% endfor %}
+  </section>
+
+  {% for name, label, kind in log_config.brief %}
+    {% if name in wide_fields %}
+      <section class="form-section full wide-field">
+        {% include "field.html" %}
+      </section>
+    {% endif %}
+  {% endfor %}
+
+  {% for name, label, kind in log_config.optional %}
+    {% if name in wide_fields %}
+      <section class="form-section full wide-field">
+        {% include "field.html" %}
+      </section>
+    {% endif %}
+  {% endfor %}
+
+  <div class="form-actions full">
+    <button type="submit">{% if mode == "new" %}发布日志{% else %}保存修改{% endif %}</button>
+  </div>
+</form>
+
+<script>
+  const operationDone = document.querySelector('[name="operation_done"]');
+  const operationDependentFields = document.querySelectorAll('[data-operation-dependent="true"]');
+  const richEditor = document.querySelector('[data-rich-field="process_record"]');
+  const richInput = document.querySelector('input[name="process_record"]');
+  const imageTools = document.querySelector('.image-size-tools');
+  const imageSizeInput = imageTools?.querySelector('input[type="range"]');
+  const imageRemoveButton = imageTools?.querySelector('button');
+  const richToolbar = document.querySelector('.rich-toolbar');
+  const frequencyRowsInput = document.querySelector('input[name="frequency_period_rows"]');
+  const frequencyInput = document.querySelector('input[name="frequency"]');
+  const periodInput = document.querySelector('input[name="period"]');
+  const frequencyTableBody = document.querySelector('.frequency-table tbody');
+  const frequencyAddButton = document.querySelector('[data-frequency-add]');
+  let selectedProcessImage = null;
+  let draggedProcessImage = null;
+
+  function updateOperationDependentVisibility() {
+    if (!operationDone) return;
+    const shouldShow = operationDone.value === '是';
+    operationDependentFields.forEach((field) => {
+      field.classList.toggle('is-hidden', !shouldShow);
+      const input = field.querySelector('input, select, textarea');
+      if (input) {
+        input.required = shouldShow;
+        if (!shouldShow) input.value = '';
+      }
+    });
+  }
+
+  if (operationDone) {
+    operationDone.addEventListener('change', updateOperationDependentVisibility);
+    updateOperationDependentVisibility();
+  }
+
+  function syncRichEditor() {
+    if (richEditor && richInput) {
+      richInput.value = richEditor.innerHTML.trim();
+    }
+  }
+
+  function insertAtCursor(node) {
+    const selection = window.getSelection();
+    if (!selection || !selection.rangeCount) {
+      richEditor.append(node);
+      return;
+    }
+    const range = selection.getRangeAt(0);
+    if (!richEditor.contains(range.commonAncestorContainer)) {
+      richEditor.append(node);
+      return;
+    }
+    range.deleteContents();
+    range.insertNode(node);
+    range.setStartAfter(node);
+    range.setEndAfter(node);
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
+
+  function prepareProcessImage(image) {
+    image.draggable = true;
+    image.alt = image.alt || '过程记录图片';
+    image.style.maxWidth = '100%';
+    image.addEventListener('dragstart', () => {
+      draggedProcessImage = image;
+    });
+  }
+
+  function selectProcessImage(image) {
+    if (selectedProcessImage) selectedProcessImage.classList.remove('is-selected');
+    selectedProcessImage = image;
+    selectedProcessImage.classList.add('is-selected');
+    if (imageTools && imageSizeInput) {
+      imageTools.classList.remove('is-hidden');
+      imageSizeInput.value = parseInt(image.style.width || image.width || 360, 10);
+    }
+  }
+
+  if (richEditor && richInput) {
+    richEditor.querySelectorAll('img').forEach(prepareProcessImage);
+    richEditor.addEventListener('input', syncRichEditor);
+    richEditor.addEventListener('click', (event) => {
+      if (event.target instanceof HTMLImageElement) {
+        selectProcessImage(event.target);
+      }
+    });
+    richEditor.addEventListener('dragover', (event) => {
+      event.preventDefault();
+    });
+    richEditor.addEventListener('drop', (event) => {
+      event.preventDefault();
+      const droppedFiles = Array.from(event.dataTransfer?.files || []).filter((file) => file.type.startsWith('image/'));
+      if (droppedFiles.length) {
+        insertImageFiles(droppedFiles);
+        return;
+      }
+      if (draggedProcessImage && event.target instanceof HTMLImageElement && event.target !== draggedProcessImage) {
+        event.target.insertAdjacentElement('beforebegin', draggedProcessImage);
+        syncRichEditor();
+      }
+    });
+    richEditor.addEventListener('paste', (event) => {
+      const files = Array.from(event.clipboardData?.files || []).filter((file) => file.type.startsWith('image/'));
+      const itemFiles = Array.from(event.clipboardData?.items || [])
+        .filter((item) => item.type.startsWith('image/'))
+        .map((item) => item.getAsFile())
+        .filter(Boolean);
+      const imageFiles = files.length ? files : itemFiles;
+      if (!imageFiles.length) return;
+      event.preventDefault();
+      insertImageFiles(imageFiles);
+    });
+    async function uploadProcessImage(file) {
+      const formData = new FormData();
+      formData.append('image', file);
+      const response = await fetch(`/uploads/process-image?{{ query_user }}`, {
+        method: 'POST',
+        body: formData,
+      });
+      if (!response.ok) {
+        throw new Error('图片上传失败');
+      }
+      return response.json();
+    }
+
+    function insertImageFromUrl(url) {
+      const image = document.createElement('img');
+      image.src = url;
+      image.style.width = '360px';
+      image.style.maxWidth = '100%';
+      image.alt = '过程记录图片';
+      prepareProcessImage(image);
+      insertAtCursor(image);
+      insertAtCursor(document.createElement('br'));
+      selectProcessImage(image);
+      syncRichEditor();
+    }
+
+    function insertImageFiles(imageFiles) {
+      imageFiles.forEach((file) => {
+        uploadProcessImage(file)
+          .then((result) => insertImageFromUrl(result.url))
+          .catch(() => alert('图片上传失败，请重试。'));
+      });
+    }
+    imageSizeInput?.addEventListener('input', () => {
+      if (!selectedProcessImage) return;
+      selectedProcessImage.style.width = `${imageSizeInput.value}px`;
+      selectedProcessImage.style.maxWidth = '100%';
+      syncRichEditor();
+    });
+    imageRemoveButton?.addEventListener('click', () => {
+      if (!selectedProcessImage) return;
+      selectedProcessImage.remove();
+      selectedProcessImage = null;
+      imageTools?.classList.add('is-hidden');
+      syncRichEditor();
+    });
+    richToolbar?.addEventListener('click', (event) => {
+      if (!(event.target instanceof Element)) return;
+      const button = event.target.closest('button');
+      if (!button) return;
+      const command = button.dataset.command;
+      const action = button.dataset.action;
+      richEditor.focus();
+      if (command) {
+        document.execCommand(command, false, null);
+        syncRichEditor();
+        return;
+      }
+      if (action === 'caption') {
+        if (!selectedProcessImage) return;
+        const caption = document.createElement('div');
+        caption.className = 'image-caption';
+        caption.contentEditable = 'true';
+        caption.textContent = '图注：';
+        selectedProcessImage.insertAdjacentElement('afterend', caption);
+        caption.focus();
+        syncRichEditor();
+      }
+      if (action === 'grid') {
+        const images = Array.from(richEditor.querySelectorAll('img'));
+        if (!images.length) return;
+        const grid = document.createElement('div');
+        grid.className = 'image-grid';
+        images.forEach((image) => {
+          const caption = image.nextElementSibling?.classList?.contains('image-caption') ? image.nextElementSibling : null;
+          const figure = document.createElement('figure');
+          figure.append(image);
+          if (caption) figure.append(caption);
+          grid.append(figure);
+        });
+        richEditor.append(grid);
+        syncRichEditor();
+      }
+    });
+    richInput.closest('form')?.addEventListener('submit', syncRichEditor);
+    syncRichEditor();
+  }
+
+  function readFrequencyRows() {
+    if (!frequencyRowsInput) return [];
+    try {
+      const parsed = JSON.parse(frequencyRowsInput.value || '[]');
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function syncFrequencyRows() {
+    if (!frequencyTableBody || !frequencyRowsInput) return;
+    const rows = Array.from(frequencyTableBody.querySelectorAll('tr')).map((row) => ({
+      frequency: row.querySelector('[data-frequency]')?.value.trim() || '',
+      period: row.querySelector('[data-period]')?.value.trim() || '',
+    }));
+    const nonEmpty = rows.filter((row) => row.frequency || row.period);
+    frequencyRowsInput.value = JSON.stringify(nonEmpty);
+    if (frequencyInput) frequencyInput.value = nonEmpty.map((row) => row.frequency).filter(Boolean).join('；');
+    if (periodInput) periodInput.value = nonEmpty.map((row) => row.period).filter(Boolean).join('；');
+    Array.from(frequencyTableBody.querySelectorAll('tr')).forEach((row, index) => {
+      row.querySelector('[data-index]').textContent = index + 1;
+    });
+  }
+
+  function addFrequencyRow(row = {}) {
+    if (!frequencyTableBody) return;
+    const tr = document.createElement('tr');
+    const indexCell = document.createElement('td');
+    indexCell.dataset.index = '';
+    const frequencyCell = document.createElement('td');
+    const frequencyField = document.createElement('input');
+    frequencyField.type = 'text';
+    frequencyField.dataset.frequency = '';
+    frequencyField.value = row.frequency || '';
+    frequencyCell.append(frequencyField);
+    const periodCell = document.createElement('td');
+    const periodField = document.createElement('input');
+    periodField.type = 'text';
+    periodField.dataset.period = '';
+    periodField.value = row.period || '';
+    periodCell.append(periodField);
+    const actionCell = document.createElement('td');
+    const deleteButton = document.createElement('button');
+    deleteButton.type = 'button';
+    deleteButton.dataset.frequencyDelete = '';
+    deleteButton.textContent = '删除';
+    actionCell.append(deleteButton);
+    tr.append(indexCell, frequencyCell, periodCell, actionCell);
+    tr.addEventListener('input', syncFrequencyRows);
+    deleteButton.addEventListener('click', () => {
+      tr.remove();
+      if (!frequencyTableBody.querySelector('tr')) addFrequencyRow();
+      syncFrequencyRows();
+    });
+    frequencyTableBody.append(tr);
+    syncFrequencyRows();
+  }
+
+  if (frequencyTableBody && frequencyRowsInput) {
+    const existingRows = readFrequencyRows();
+    if (existingRows.length) {
+      existingRows.forEach((row) => addFrequencyRow(row));
+    } else {
+      addFrequencyRow();
+      addFrequencyRow();
+      addFrequencyRow();
+    }
+    frequencyAddButton?.addEventListener('click', () => addFrequencyRow());
+    frequencyRowsInput.closest('form')?.addEventListener('submit', syncFrequencyRows);
+  }
+</script>
+{% endblock %}
