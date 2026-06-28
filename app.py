@@ -9,13 +9,14 @@ import base64
 import re
 from datetime import datetime
 from html import escape
+from html.parser import HTMLParser
 from io import BytesIO
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -25,9 +26,13 @@ DATA_DIR = BASE_DIR / "data"
 DB_PATH = DATA_DIR / "app.db"
 COMMENT_ATTACHMENTS_DIR = DATA_DIR / "comment_attachments"
 PROCESS_IMAGES_DIR = DATA_DIR / "process_images"
+DATA_FILES_DIR = DATA_DIR / "data_files"
+MAX_DATA_FILE_SIZE = 500 * 1024 * 1024
+MAX_DAILY_UPLOADS = 20
 
 COMMENT_ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
 PROCESS_IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+DATA_FILES_DIR.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="试验日志记录系统")
 app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
@@ -103,6 +108,7 @@ def get_db() -> sqlite3.Connection:
     DATA_DIR.mkdir(exist_ok=True)
     COMMENT_ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
     PROCESS_IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+    DATA_FILES_DIR.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
@@ -148,6 +154,9 @@ def init_db() -> None:
             )
             """
         )
+        comment_columns = {row["name"] for row in conn.execute("PRAGMA table_info(comments)").fetchall()}
+        if "edited_at" not in comment_columns:
+            conn.execute("ALTER TABLE comments ADD COLUMN edited_at TEXT")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS comment_attachments (
@@ -158,6 +167,22 @@ def init_db() -> None:
                 size INTEGER NOT NULL,
                 created_at TEXT NOT NULL,
                 FOREIGN KEY(comment_id) REFERENCES comments(id) ON DELETE CASCADE
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS data_files (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                log_id INTEGER,
+                uploader_id INTEGER NOT NULL,
+                original_name TEXT NOT NULL,
+                stored_name TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                content_type TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(log_id) REFERENCES logs(id) ON DELETE SET NULL,
+                FOREIGN KEY(uploader_id) REFERENCES users(id)
             )
             """
         )
@@ -214,6 +239,7 @@ def current_user(request: Request) -> dict[str, Any]:
 
 def context(request: Request, extra: dict[str, Any] | None = None) -> dict[str, Any]:
     user = current_user(request)
+    stylesheet_path = BASE_DIR / "static" / "styles.css"
     data = {
         "request": request,
         "user": user,
@@ -224,6 +250,8 @@ def context(request: Request, extra: dict[str, Any] | None = None) -> dict[str, 
         "operation_method_options": OPERATION_METHOD_OPTIONS,
         "frequency_period_rows": frequency_period_rows,
         "query_user": f"user_id={user['id']}",
+        "current_path": request.url.path,
+        "asset_version": int(stylesheet_path.stat().st_mtime),
     }
     if extra:
         data.update(extra)
@@ -244,6 +272,199 @@ def can_comment(user: dict[str, Any]) -> bool:
 
 def can_delete_comment(user: dict[str, Any], comment: dict[str, Any]) -> bool:
     return user["role"] == "admin" or comment["author_id"] == user["id"]
+
+
+def can_edit_comment(user: dict[str, Any], comment: dict[str, Any]) -> bool:
+    return can_delete_comment(user, comment)
+
+
+def can_upload_data_file(user: dict[str, Any]) -> bool:
+    return user["role"] != "agent"
+
+
+def format_file_size(size: int) -> str:
+    value = float(size)
+    for unit in ["B", "KB", "MB", "GB"]:
+        if value < 1024 or unit == "GB":
+            return f"{value:.1f} {unit}" if unit != "B" else f"{int(value)} B"
+        value /= 1024
+    return f"{size} B"
+
+
+def row_to_data_file(row: sqlite3.Row) -> dict[str, Any]:
+    data = dict(row)
+    data["size_text"] = format_file_size(data["size"])
+    content_type = data.get("content_type") or "application/octet-stream"
+    if content_type.startswith("image/"):
+        data["type_label"] = "图片"
+    elif content_type.startswith("text/"):
+        data["type_label"] = "文本"
+    elif content_type == "application/pdf":
+        data["type_label"] = "PDF"
+    elif "spreadsheet" in content_type or "excel" in content_type:
+        data["type_label"] = "表格"
+    elif "presentation" in content_type or "powerpoint" in content_type:
+        data["type_label"] = "演示文稿"
+    elif "wordprocessing" in content_type or "msword" in content_type:
+        data["type_label"] = "文档"
+    else:
+        data["type_label"] = "数据"
+    return data
+
+
+def data_file_filters_from_request(request: Request) -> dict[str, str]:
+    return {
+        "q": request.query_params.get("q", "").strip(),
+        "content_type": request.query_params.get("content_type", "").strip(),
+        "uploader_id": request.query_params.get("uploader_id", "").strip(),
+        "log_id": request.query_params.get("log_id", "").strip(),
+        "date": request.query_params.get("date", "").strip(),
+    }
+
+
+def data_files_for(filters: dict[str, str] | None = None, log_id: int | None = None) -> list[dict[str, Any]]:
+    filters = filters or {}
+    where = []
+    params: list[Any] = []
+    if log_id is not None:
+        where.append("data_files.log_id = ?")
+        params.append(log_id)
+    if filters.get("q"):
+        where.append("(data_files.original_name LIKE ? OR logs.title LIKE ?)")
+        keyword = f"%{filters['q']}%"
+        params.extend([keyword, keyword])
+    if filters.get("content_type"):
+        where.append("data_files.content_type LIKE ?")
+        params.append(f"{filters['content_type']}%")
+    if filters.get("uploader_id"):
+        where.append("data_files.uploader_id = ?")
+        params.append(filters["uploader_id"])
+    if filters.get("log_id"):
+        where.append("data_files.log_id = ?")
+        params.append(filters["log_id"])
+    if filters.get("date"):
+        where.append("date(data_files.created_at) = ?")
+        params.append(filters["date"])
+    where_sql = "WHERE " + " AND ".join(where) if where else ""
+    with get_db() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT data_files.*, users.name AS uploader_name, logs.title AS log_title
+            FROM data_files
+            JOIN users ON users.id = data_files.uploader_id
+            LEFT JOIN logs ON logs.id = data_files.log_id
+            {where_sql}
+            ORDER BY data_files.created_at DESC, data_files.id DESC
+            """,
+            params,
+        ).fetchall()
+    return [row_to_data_file(row) for row in rows]
+
+
+def can_download_data_file(user: dict[str, Any], file_row: dict[str, Any]) -> bool:
+    if user["role"] in {"admin", "agent"}:
+        return True
+    if file_row["uploader_id"] == user["id"]:
+        return True
+    if file_row.get("log_id"):
+        try:
+            log = log_with_names(file_row["log_id"])
+        except HTTPException:
+            return False
+        return can_edit(user, log)
+    return False
+
+
+def data_file_by_id(file_id: int) -> dict[str, Any]:
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM data_files WHERE id = ?", (file_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="文件不存在")
+    return row_to_data_file(row)
+
+
+def can_delete_data_file(user: dict[str, Any], file_row: dict[str, Any]) -> bool:
+    if user["role"] == "agent":
+        return False
+    return user["role"] == "admin" or file_row["uploader_id"] == user["id"]
+
+
+def can_unlink_data_file(user: dict[str, Any], file_row: dict[str, Any]) -> bool:
+    if user["role"] == "agent":
+        return False
+    if user["role"] == "admin" or file_row["uploader_id"] == user["id"]:
+        return True
+    if file_row.get("log_id"):
+        try:
+            return can_edit(user, log_with_names(file_row["log_id"]))
+        except HTTPException:
+            return False
+    return False
+
+
+def can_link_data_file_to_log(user: dict[str, Any], file_row: dict[str, Any], log_id: int) -> bool:
+    if user["role"] == "agent":
+        return False
+    if user["role"] == "admin" or file_row["uploader_id"] == user["id"]:
+        return True
+    try:
+        target_log = log_with_names(log_id)
+    except HTTPException:
+        return False
+    if not can_edit(user, target_log):
+        return False
+    return not file_row.get("log_id") or can_unlink_data_file(user, file_row)
+
+
+def can_update_data_file_log(user: dict[str, Any], file_row: dict[str, Any], log_id: int | None) -> bool:
+    if log_id is None:
+        return can_unlink_data_file(user, file_row)
+    return can_link_data_file_to_log(user, file_row, log_id)
+
+
+def manageable_logs_for_data_file(user: dict[str, Any], file_row: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    if user["role"] == "agent":
+        return []
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT logs.*, users.name AS owner_name
+            FROM logs
+            JOIN users ON users.id = logs.owner_id
+            ORDER BY logs.updated_at DESC, logs.id DESC
+            """
+        ).fetchall()
+    logs = [row_to_log(row) | {"owner_name": row["owner_name"]} for row in rows]
+    if user["role"] == "admin":
+        return logs
+    if file_row and file_row.get("uploader_id") == user["id"]:
+        return logs
+    return [log for log in logs if can_edit(user, log)]
+
+
+def enrich_data_file_permissions(files: list[dict[str, Any]], user: dict[str, Any]) -> list[dict[str, Any]]:
+    for file_row in files:
+        file_row["can_download"] = can_download_data_file(user, file_row)
+        file_row["can_delete"] = can_delete_data_file(user, file_row)
+        file_row["can_unlink"] = can_unlink_data_file(user, file_row)
+        file_row["manageable_logs"] = [
+            log for log in manageable_logs_for_data_file(user, file_row)
+            if can_update_data_file_log(user, file_row, log["id"])
+        ]
+        file_row["can_update_log"] = bool(file_row["manageable_logs"]) or file_row["can_unlink"]
+    return files
+
+
+def linkable_data_files_for_log(user: dict[str, Any], log_id: int) -> list[dict[str, Any]]:
+    files = data_files_for()
+    return [file_row for file_row in files if file_row.get("log_id") != log_id and can_link_data_file_to_log(user, file_row, log_id)]
+
+
+def file_action_redirect(request: Request, fallback: str = "/files") -> str:
+    next_target = str(request.query_params.get("next") or "").strip()
+    if next_target.startswith("/files") or next_target.startswith("/logs/"):
+        return next_target
+    return f"{fallback}?user_id={current_user(request)['id']}"
 
 
 def parse_form_body(body: bytes) -> dict[str, str]:
@@ -338,25 +559,42 @@ def frequency_period_markdown(fields: dict[str, Any]) -> list[str]:
     return lines
 
 
-def process_record_image_items(fields: dict[str, Any]) -> list[dict[str, Any]]:
-    html = fields.get("process_record") or ""
-    items = []
-    for tag in re.findall(r"<img[^>]*>", html, flags=re.I):
-        src_match = re.search(r"src=[\"']([^\"']+)[\"']", tag, flags=re.I)
-        if not src_match:
-            continue
-        src = src_match.group(1)
+class ProcessRecordImageParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.items: list[dict[str, Any]] = []
+        self.grid_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr = {name.lower(): value or "" for name, value in attrs}
+        class_names = set(attr.get("class", "").split())
+        if tag.lower() == "div" and "image-grid" in class_names:
+            self.grid_depth += 1
+        if tag.lower() != "img":
+            return
+        src = attr.get("src", "")
         if not (src.startswith("data:image/") or src.startswith("/process-images/")):
-            continue
+            return
         width = 360
-        style_match = re.search(r"width\s*:\s*(\d+)px", tag, flags=re.I)
-        attr_match = re.search(r"\swidth=[\"']?(\d+)", tag, flags=re.I)
+        style_match = re.search(r"width\s*:\s*(\d+)px", attr.get("style", ""), flags=re.I)
         if style_match:
             width = int(style_match.group(1))
-        elif attr_match:
-            width = int(attr_match.group(1))
-        items.append({"src": src, "width": max(120, min(width, 760))})
-    return items
+        elif attr.get("width", "").isdigit():
+            width = int(attr["width"])
+        is_grid = self.grid_depth > 0 or attr.get("data-grid") == "true" or "grid-image" in class_names
+        if is_grid:
+            width = 220
+        self.items.append({"src": src, "width": max(120, min(width, 760)), "grid": is_grid})
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "div" and self.grid_depth:
+            self.grid_depth -= 1
+
+
+def process_record_image_items(fields: dict[str, Any]) -> list[dict[str, Any]]:
+    parser = ProcessRecordImageParser()
+    parser.feed(fields.get("process_record") or "")
+    return parser.items
 
 
 def process_record_images_from_fields(fields: dict[str, Any]) -> list[str]:
@@ -504,8 +742,21 @@ def comments_for_log(log_id: int) -> list[dict[str, Any]]:
 def mark_comment_permissions(comments: list[dict[str, Any]], user: dict[str, Any]) -> None:
     for comment in comments:
         comment["can_delete"] = can_delete_comment(user, comment)
+        comment["can_edit"] = can_edit_comment(user, comment)
+        comment["mentioned_current_user"] = comment.get("mention_user_id") == user["id"]
         for reply in comment["replies"]:
             reply["can_delete"] = can_delete_comment(user, reply)
+            reply["can_edit"] = can_edit_comment(user, reply)
+            reply["mentioned_current_user"] = reply.get("mention_user_id") == user["id"]
+
+
+def mentioned_comment_count(comments: list[dict[str, Any]], user: dict[str, Any]) -> int:
+    count = 0
+    for comment in comments:
+        if comment.get("mention_user_id") == user["id"]:
+            count += 1
+        count += mentioned_comment_count(comment["replies"], user)
+    return count
 
 
 async def create_comment_from_request(request: Request, log_id: int, parent_id: int | None = None) -> None:
@@ -780,8 +1031,9 @@ def docx_export(log: dict[str, Any]) -> bytes:
             name, image_type, data = parsed
             rid = f"rId{index + 1}"
             image_parts.append((name, image_type, data, rid))
-            width = int(image_item["width"] * 9525)
-            height = int(width * 0.62)
+            display_width = 220 if image_item.get("grid") else image_item["width"]
+            width = int(display_width * 9525)
+            height = int(width * (0.74 if image_item.get("grid") else 0.62))
             image_xml += docx_image_paragraph(rid, width=width, height=height)
     for title, text in template_rows(log):
         if log["log_type"] == "sound_wave" and title == "2、作业信息":
@@ -897,6 +1149,120 @@ def index(request: Request) -> HTMLResponse:
     return templates.TemplateResponse(request, "index.html", context(request, {"logs": logs, "can_create": user["role"] != "agent"}))
 
 
+@app.get("/files", response_class=HTMLResponse)
+def files_page(request: Request) -> HTMLResponse:
+    user = current_user(request)
+    filters = data_file_filters_from_request(request)
+    files = enrich_data_file_permissions(data_files_for(filters), user)
+    with get_db() as conn:
+        logs = conn.execute("SELECT id, title FROM logs ORDER BY updated_at DESC, id DESC").fetchall()
+    return templates.TemplateResponse(
+        request,
+        "files.html",
+        context(
+            request,
+            {
+                "files": files,
+                "filters": filters,
+                "logs": [dict(row) for row in logs],
+                "can_upload_file": can_upload_data_file(user),
+                "max_file_size_mb": MAX_DATA_FILE_SIZE // (1024 * 1024),
+            },
+        ),
+    )
+
+
+@app.post("/files/upload")
+async def upload_data_file(request: Request) -> RedirectResponse:
+    user = current_user(request)
+    if not can_upload_data_file(user):
+        raise HTTPException(status_code=403, detail="Agent 只读，不能上传文件")
+    form = await request.form()
+    upload = form.get("file")
+    if upload is None or not getattr(upload, "filename", ""):
+        raise HTTPException(status_code=400, detail="请选择要上传的文件")
+    log_raw = str(form.get("log_id") or "").strip()
+    log_id = int(log_raw) if log_raw else None
+    if log_id:
+        get_log_for_action(log_id)
+    timestamp = now_text()
+    today = timestamp[:10]
+    with get_db() as conn:
+        count = conn.execute(
+            "SELECT COUNT(*) AS count FROM data_files WHERE uploader_id = ? AND date(created_at) = ?",
+            (user["id"], today),
+        ).fetchone()["count"]
+    if count >= MAX_DAILY_UPLOADS:
+        raise HTTPException(status_code=400, detail=f"每日最多上传 {MAX_DAILY_UPLOADS} 个文件")
+
+    original_name = Path(upload.filename).name
+    suffix = Path(original_name).suffix
+    stored_name = f"{uuid.uuid4().hex}{suffix}"
+    target = DATA_FILES_DIR / stored_name
+    size = 0
+    with target.open("wb") as file_obj:
+        while True:
+            chunk = await upload.read(1024 * 1024)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > MAX_DATA_FILE_SIZE:
+                file_obj.close()
+                target.unlink(missing_ok=True)
+                raise HTTPException(status_code=400, detail=f"单文件不能超过 {MAX_DATA_FILE_SIZE // (1024 * 1024)}MB")
+            file_obj.write(chunk)
+
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO data_files (log_id, uploader_id, original_name, stored_name, size, content_type, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (log_id, user["id"], original_name, stored_name, size, getattr(upload, "content_type", "") or "application/octet-stream", timestamp),
+        )
+    redirect_target = f"/logs/{log_id}?user_id={user['id']}#data-files" if log_id else f"/files?user_id={user['id']}"
+    return RedirectResponse(redirect_target, status_code=303)
+
+
+@app.get("/files/{file_id}/download")
+def download_data_file(request: Request, file_id: int) -> FileResponse:
+    user = current_user(request)
+    file_row = data_file_by_id(file_id)
+    if not can_download_data_file(user, file_row):
+        raise HTTPException(status_code=403, detail="没有下载该文件的权限")
+    path = DATA_FILES_DIR / file_row["stored_name"]
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="文件实体不存在")
+    return FileResponse(path, filename=file_row["original_name"], media_type=file_row["content_type"])
+
+
+@app.post("/files/{file_id}/log")
+async def update_data_file_log(request: Request, file_id: int) -> RedirectResponse:
+    user = current_user(request)
+    file_row = data_file_by_id(file_id)
+    form = await request.form()
+    log_raw = str(form.get("log_id") or "").strip()
+    log_id = int(log_raw) if log_raw else None
+    if not can_update_data_file_log(user, file_row, log_id):
+        raise HTTPException(status_code=403, detail="没有关联或解除关联该文件的权限")
+    with get_db() as conn:
+        conn.execute("UPDATE data_files SET log_id = ? WHERE id = ?", (log_id, file_id))
+    return RedirectResponse(file_action_redirect(request), status_code=303)
+
+
+@app.post("/files/{file_id}/delete")
+def delete_data_file(request: Request, file_id: int) -> RedirectResponse:
+    user = current_user(request)
+    file_row = data_file_by_id(file_id)
+    if not can_delete_data_file(user, file_row):
+        raise HTTPException(status_code=403, detail="没有删除该文件的权限")
+    path = DATA_FILES_DIR / file_row["stored_name"]
+    with get_db() as conn:
+        conn.execute("DELETE FROM data_files WHERE id = ?", (file_id,))
+    path.unlink(missing_ok=True)
+    return RedirectResponse(file_action_redirect(request), status_code=303)
+
+
 @app.get("/logs/new", response_class=HTMLResponse)
 def new_log(request: Request, log_type: str = "uav") -> HTMLResponse:
     user = current_user(request)
@@ -1010,6 +1376,31 @@ async def create_reply(request: Request, log_id: int, comment_id: int) -> Redire
     return RedirectResponse(f"/logs/{log_id}?user_id={user['id']}#comments", status_code=303)
 
 
+@app.post("/logs/{log_id}/comments/{comment_id}/edit")
+async def edit_comment(request: Request, log_id: int, comment_id: int) -> RedirectResponse:
+    user = current_user(request)
+    if not can_comment(user):
+        raise HTTPException(status_code=403, detail="Agent 只读，不能编辑评论")
+    form = await request.form()
+    content = str(form.get("content") or "").strip()
+    if not content:
+        raise HTTPException(status_code=400, detail="评论内容不能为空")
+    mention_raw = str(form.get("mention_user_id") or "").strip()
+    mention_user_id = int(mention_raw) if mention_raw else None
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM comments WHERE id = ? AND log_id = ?", (comment_id, log_id)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="评论不存在")
+        comment = dict(row)
+        if not can_edit_comment(user, comment):
+            raise HTTPException(status_code=403, detail="没有编辑该评论的权限")
+        conn.execute(
+            "UPDATE comments SET content = ?, mention_user_id = ?, edited_at = ? WHERE id = ?",
+            (content, mention_user_id, now_text(), comment_id),
+        )
+    return RedirectResponse(f"/logs/{log_id}?user_id={user['id']}#comments", status_code=303)
+
+
 @app.post("/logs/{log_id}/comments/{comment_id}/delete")
 def delete_comment(request: Request, log_id: int, comment_id: int) -> RedirectResponse:
     user = current_user(request)
@@ -1072,6 +1463,8 @@ def show_log(request: Request, log_id: int) -> HTMLResponse:
     log = log_with_names(log_id)
     comments = comments_for_log(log_id)
     mark_comment_permissions(comments, user)
+    mention_count = mentioned_comment_count(comments, user)
+    data_files = enrich_data_file_permissions(data_files_for(log_id=log_id), user)
     return templates.TemplateResponse(
         request,
         "detail.html",
@@ -1082,7 +1475,11 @@ def show_log(request: Request, log_id: int) -> HTMLResponse:
                 "editable": can_edit(user, log),
                 "commentable": can_comment(user),
                 "comments": comments,
+                "mention_count": mention_count,
                 "process_record_images": process_record_images_from_fields(log["fields"]),
+                "data_files": data_files,
+                "linkable_data_files": linkable_data_files_for_log(user, log_id),
+                "can_upload_file": can_upload_data_file(user),
             },
         ),
     )

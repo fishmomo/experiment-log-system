@@ -3,5 +3,6 @@ __pycache__/
 data/*.db
 data/comment_attachments/
 data/process_images/
+data/data_files/
 server.*.log
 tmp/

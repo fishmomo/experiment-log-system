@@ -118,8 +118,21 @@
 
   function syncRichEditor() {
     if (richEditor && richInput) {
+      normalizeImageGrids();
       richInput.value = richEditor.innerHTML.trim();
     }
+  }
+
+  function normalizeImageGrids() {
+    if (!richEditor) return;
+    richEditor.querySelectorAll('.image-grid img').forEach((image) => {
+      image.dataset.grid = 'true';
+      image.classList.add('grid-image');
+      image.style.width = '100%';
+      image.style.maxWidth = '100%';
+      image.style.height = '180px';
+      image.style.objectFit = 'contain';
+    });
   }
 
   function insertAtCursor(node) {
@@ -275,6 +288,7 @@
           grid.append(figure);
         });
         richEditor.append(grid);
+        normalizeImageGrids();
         syncRichEditor();
       }
     });

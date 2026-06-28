@@ -23,12 +23,15 @@ def main() -> None:
         app.COMMENT_ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
         app.PROCESS_IMAGES_DIR = Path(temp_dir) / "process_images"
         app.PROCESS_IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+        app.DATA_FILES_DIR = Path(temp_dir) / "data_files"
+        app.DATA_FILES_DIR.mkdir(parents=True, exist_ok=True)
         app.init_db()
 
         with TestClient(app.app) as client:
             response = client.get("/")
             assert response.status_code == 200
             assert "日志列表" in response.text
+            assert "styles.css?v=" in response.text
 
             uploaded_image = client.post(
                 "/uploads/process-image?user_id=1",
@@ -67,12 +70,107 @@ def main() -> None:
             assert "data:image/png;base64" not in detail.text
             assert "图注：测试图片" in detail.text
             assert "可编辑" in detail.text
+            assert "/image-viewer?src=" not in detail.text
+            assert "data-image-dialog" in detail.text
+            assert "data-image-zoom=\"in\"" in detail.text
 
             agent_detail = client.get(created.headers["location"].replace("user_id=1", "user_id=4"))
             assert agent_detail.status_code == 200
             assert "只读" in agent_detail.text
 
             log_id = created.headers["location"].split("/logs/")[1].split("?")[0]
+            data_upload = client.post(
+                "/files/upload?user_id=1",
+                data={"log_id": log_id},
+                files={"file": ("sample.txt", b"sample data", "text/plain")},
+                follow_redirects=False,
+            )
+            assert data_upload.status_code == 303
+            files_page = client.get("/files?user_id=1")
+            assert files_page.status_code == 200
+            assert "sample.txt" in files_page.text
+            assert f"/logs/{log_id}?user_id=1" in files_page.text
+            log_files = client.get(f"/logs/{log_id}?user_id=1")
+            assert 'id="data-files"' in log_files.text
+            assert "sample.txt" in log_files.text
+            download = client.get("/files/1/download?user_id=4")
+            assert download.status_code == 200
+            assert download.content == b"sample data"
+            agent_upload = client.post(
+                "/files/upload?user_id=4",
+                files={"file": ("agent.txt", b"x", "text/plain")},
+                follow_redirects=False,
+            )
+            assert agent_upload.status_code == 403
+            denied_file_unlink = client.post(
+                "/files/1/log?user_id=2",
+                data={"log_id": ""},
+                follow_redirects=False,
+            )
+            assert denied_file_unlink.status_code == 403
+            uploader_file_unlink = client.post(
+                "/files/1/log?user_id=1",
+                data={"log_id": ""},
+                follow_redirects=False,
+            )
+            assert uploader_file_unlink.status_code == 303
+            uploader_file_relink = client.post(
+                "/files/1/log?user_id=1",
+                data={"log_id": log_id},
+                follow_redirects=False,
+            )
+            assert uploader_file_relink.status_code == 303
+            agent_file_link = client.post(
+                "/files/1/log?user_id=4",
+                data={"log_id": log_id},
+                follow_redirects=False,
+            )
+            assert agent_file_link.status_code == 403
+            admin_delete_upload = client.post(
+                "/files/upload?user_id=2",
+                files={"file": ("admin-delete.txt", b"delete me", "text/plain")},
+                follow_redirects=False,
+            )
+            assert admin_delete_upload.status_code == 303
+            admin_file_delete = client.post("/files/2/delete?user_id=3", follow_redirects=False)
+            assert admin_file_delete.status_code == 303
+            deleted_file_download = client.get("/files/2/download?user_id=3")
+            assert deleted_file_download.status_code == 404
+            owner_delete_upload = client.post(
+                "/files/upload?user_id=1",
+                files={"file": ("owner-delete.txt", b"delete mine", "text/plain")},
+                follow_redirects=False,
+            )
+            assert owner_delete_upload.status_code == 303
+            owner_file_delete = client.post("/files/3/delete?user_id=1", follow_redirects=False)
+            assert owner_file_delete.status_code == 303
+            agent_file_delete = client.post("/files/1/delete?user_id=4", follow_redirects=False)
+            assert agent_file_delete.status_code == 403
+            shared_file_upload = client.post(
+                "/files/upload?user_id=2",
+                files={"file": ("shared.txt", b"shared", "text/plain")},
+                follow_redirects=False,
+            )
+            assert shared_file_upload.status_code == 303
+            log_owner_link = client.post(
+                "/files/4/log?user_id=1",
+                data={"log_id": log_id},
+                follow_redirects=False,
+            )
+            assert log_owner_link.status_code == 303
+            log_owner_unlink = client.post(
+                "/files/4/log?user_id=1",
+                data={"log_id": ""},
+                follow_redirects=False,
+            )
+            assert log_owner_unlink.status_code == 303
+            log_owner_delete_other_file = client.post("/files/4/delete?user_id=1", follow_redirects=False)
+            assert log_owner_delete_other_file.status_code == 403
+            files_after_actions = client.get("/files?user_id=1")
+            assert 'class="data-file-card is-management"' in files_after_actions.text
+            assert "data-file-linked-log" in files_after_actions.text
+            assert 'action="/files/1/log?user_id=1&next=/files%3Fuser_id=1"' in files_after_actions.text
+            assert 'action="/files/1/delete?user_id=1&next=/files%3Fuser_id=1"' in files_after_actions.text
             comment = client.post(
                 f"/logs/{log_id}/comments?user_id=1",
                 data={"content": "第一条评论", "mention_user_id": "2"},
@@ -84,6 +182,29 @@ def main() -> None:
             assert "第一条评论" in commented_detail.text
             assert "@用户2" in commented_detail.text
             assert "note.txt" in commented_detail.text
+            mentioned_detail = client.get(f"/logs/{log_id}?user_id=2")
+            assert "当前有 1 条记录提到了你" in mentioned_detail.text
+            assert "is-mentioned" in mentioned_detail.text
+            denied_comment_edit = client.post(
+                f"/logs/{log_id}/comments/1/edit?user_id=2",
+                data={"content": "越权编辑", "mention_user_id": "1"},
+                follow_redirects=False,
+            )
+            assert denied_comment_edit.status_code == 403
+            author_comment_edit = client.post(
+                f"/logs/{log_id}/comments/1/edit?user_id=1",
+                data={"content": "第一条评论已编辑", "mention_user_id": "2"},
+                follow_redirects=False,
+            )
+            assert author_comment_edit.status_code == 303
+            edited_detail = client.get(f"/logs/{log_id}?user_id=1")
+            assert "第一条评论已编辑" in edited_detail.text
+            assert "已编辑" in edited_detail.text
+            assert 'class="comment-actions"' in edited_detail.text
+            assert 'data-toggle-comment-panel="reply-1"' in edited_detail.text
+            assert 'data-toggle-comment-panel="edit-1"' in edited_detail.text
+            assert 'class="comment-panel is-hidden"' in edited_detail.text
+            assert 'class="comment-action danger-action"' in edited_detail.text
 
             reply = client.post(
                 f"/logs/{log_id}/comments/1/reply?user_id=2",
@@ -105,7 +226,7 @@ def main() -> None:
             assert author_reply_delete.status_code == 303
             after_reply_delete = client.get(f"/logs/{log_id}?user_id=1")
             assert "回复评论" not in after_reply_delete.text
-            assert "第一条评论" in after_reply_delete.text
+            assert "第一条评论已编辑" in after_reply_delete.text
 
             admin_comment_delete = client.post(f"/logs/{log_id}/comments/1/delete?user_id=3", follow_redirects=False)
             assert admin_comment_delete.status_code == 303
@@ -144,6 +265,7 @@ def main() -> None:
             assert "[图片]" not in document_xml
             assert "2、作业信息" in document_xml
             assert '<w:jc w:val="center"/>' in document_xml
+            assert 'cx="2095500"' in document_xml
             assert media_names
 
             sound_payload = {

@@ -57,20 +57,22 @@
             <span>频率 / 时段</span>
             {% set fp_rows = frequency_period_rows(log.fields) %}
             {% if fp_rows %}
-              <table class="detail-mini-table">
-                <thead>
-                  <tr><th>序号</th><th>频率</th><th>时段</th></tr>
-                </thead>
-                <tbody>
-                  {% for row in fp_rows %}
-                    <tr>
-                      <td>{{ loop.index }}</td>
-                      <td>{{ row.frequency or "未填写" }}</td>
-                      <td>{{ row.period or "未填写" }}</td>
-                    </tr>
-                  {% endfor %}
-                </tbody>
-              </table>
+              <div class="detail-table-scroll">
+                <table class="detail-mini-table">
+                  <thead>
+                    <tr><th>序号</th><th>频率</th><th>时段</th></tr>
+                  </thead>
+                  <tbody>
+                    {% for row in fp_rows %}
+                      <tr>
+                        <td>{{ loop.index }}</td>
+                        <td>{{ row.frequency or "未填写" }}</td>
+                        <td>{{ row.period or "未填写" }}</td>
+                      </tr>
+                    {% endfor %}
+                  </tbody>
+                </table>
+              </div>
             {% else %}
               <p>未填写</p>
             {% endif %}
@@ -116,63 +118,142 @@
   {% endfor %}
 </section>
 
+<section class="panel data-files-panel" id="data-files">
+  <div class="section-head">
+    <div>
+      <span class="eyebrow">数据资料</span>
+      <h2>关联数据文件</h2>
+      <p>管理与当前日志相关的试验数据文件。</p>
+    </div>
+    <a class="button ghost" href="/files?log_id={{ log.id }}&{{ query_user }}">查看文件台账</a>
+  </div>
+
+  {% if can_upload_file %}
+    <form class="file-upload-form compact" method="post" action="/files/upload?{{ query_user }}" enctype="multipart/form-data">
+      <input type="hidden" name="log_id" value="{{ log.id }}">
+      <label>
+        文件
+        <input type="file" name="file" required>
+      </label>
+      <button type="submit">上传并关联</button>
+    </form>
+  {% endif %}
+
+  {% if linkable_data_files %}
+    <form class="file-upload-form compact" method="post" action="/files/{{ linkable_data_files[0].id }}/log?{{ query_user }}&next=/logs/{{ log.id }}%3F{{ query_user }}">
+      <label>
+        选择已有文件关联当前日志
+        <select name="file_action_target" onchange="this.form.action='/files/' + this.value + '/log?{{ query_user }}&next=/logs/{{ log.id }}%3F{{ query_user }}'">
+          {% for file in linkable_data_files %}
+            <option value="{{ file.id }}">{{ file.original_name }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <input type="hidden" name="log_id" value="{{ log.id }}">
+      <button type="submit">关联</button>
+    </form>
+  {% endif %}
+
+  {% if data_files %}
+    <div class="data-file-list">
+      {% for file in data_files %}
+        <article class="data-file-card">
+          <div class="file-type-badge">{{ file.type_label or "数据" }}</div>
+          <div class="data-file-main">
+            <h3 title="{{ file.original_name }}">{{ file.original_name }}</h3>
+            <div class="data-file-meta">
+              <span>{{ file.size_text }}</span>
+              <span>{{ file.uploader_name }}</span>
+              <span>{{ file.created_at }}</span>
+            </div>
+          </div>
+          <div class="file-actions data-file-actions">
+            {% if file.can_download %}
+              <a class="table-link" href="/files/{{ file.id }}/download?{{ query_user }}">下载</a>
+            {% endif %}
+            {% if file.can_unlink %}
+              <form class="inline-delete" method="post" action="/files/{{ file.id }}/log?{{ query_user }}&next=/logs/{{ log.id }}%3F{{ query_user }}">
+                <input type="hidden" name="log_id" value="">
+                <button class="comment-action" type="submit">解除关联</button>
+              </form>
+            {% endif %}
+            {% if file.can_delete %}
+              <form class="inline-delete" method="post" action="/files/{{ file.id }}/delete?{{ query_user }}&next=/logs/{{ log.id }}%3F{{ query_user }}" onsubmit="return confirm('确认删除这个数据文件？删除后不可恢复。')">
+                <button class="comment-action danger-action" type="submit">删除</button>
+              </form>
+            {% endif %}
+          </div>
+        </article>
+      {% endfor %}
+    </div>
+  {% else %}
+    <div class="empty compact-empty">暂无关联数据文件</div>
+  {% endif %}
+</section>
+
+<div class="image-dialog" data-image-dialog hidden>
+  <div class="image-dialog-backdrop" data-image-dialog-close></div>
+  <section class="image-dialog-window" role="dialog" aria-modal="true" aria-label="图片浏览">
+    <header class="image-dialog-toolbar">
+      <strong>图片浏览</strong>
+      <div>
+        <button type="button" data-image-zoom="out">缩小</button>
+        <button type="button" data-image-zoom="fit">适应窗口</button>
+        <button type="button" data-image-zoom="in">放大</button>
+        <button type="button" data-image-dialog-close>关闭</button>
+      </div>
+    </header>
+    <div class="image-dialog-stage">
+      <img alt="过程记录图片预览" data-image-dialog-img>
+    </div>
+  </section>
+</div>
+
 <section class="panel comments-panel" id="comments">
   <div class="section-head">
     <div>
       <span class="eyebrow">协作记录</span>
       <h2>评论</h2>
-      <p>记录沟通、补充说明、附件和 @用户。</p>
+      <p>记录沟通、补充说明、附件和 @用户。{% if mention_count %}当前有 {{ mention_count }} 条记录提到了你。{% endif %}</p>
     </div>
   </div>
 
-  {% if commentable %}
-    <form class="comment-form" method="post" action="/logs/{{ log.id }}/comments?{{ query_user }}" enctype="multipart/form-data">
-      <label>
-        评论内容
-        <textarea name="content" rows="3" required></textarea>
-      </label>
-      <div class="comment-tools">
-        <label>
-          @用户
-          <select name="mention_user_id">
-            <option value="">No mention</option>
-            {% for item in users %}
-              {% if item.id != user.id %}
-                <option value="{{ item.id }}">{{ item.name }}</option>
-              {% endif %}
-            {% endfor %}
-          </select>
-        </label>
-        <label>
-          附件
-          <input type="file" name="attachment">
-        </label>
-      </div>
-      <div class="form-actions inline">
-        <button type="submit">发表评论</button>
-      </div>
-    </form>
-  {% else %}
-    <div class="readonly-note">Agent 只读，不能发表评论或回复。</div>
-  {% endif %}
+  <div class="comment-filter" aria-label="协作记录筛选">
+    <button type="button" class="is-selected" data-comment-filter="all">全部</button>
+    <button type="button" data-comment-filter="mentioned">提到我的</button>
+    <button type="button" data-comment-filter="mine">我发布的</button>
+  </div>
 
   <div class="comment-list {% if not comments %}is-empty{% endif %}">
     {% if comments %}
       {% for comment in comments %}
-        <article class="comment-item">
+        <article class="comment-item {% if comment.mentioned_current_user %}is-mentioned{% endif %}" data-comment-item data-author-id="{{ comment.author_id }}" data-mentioned-id="{{ comment.mention_user_id or '' }}">
           <header>
-            <strong>{{ comment.author_name }}</strong>
-            <span>{{ comment.created_at }}</span>
-            {% if comment.mention_name %}
-              <em>@{{ comment.mention_name }}</em>
+            <div class="comment-meta">
+              <strong>{{ comment.author_name }}</strong>
+              <span>{{ comment.created_at }}</span>
+              {% if comment.edited_at %}
+                <span>已编辑 {{ comment.edited_at }}</span>
+              {% endif %}
+              {% if comment.mention_name %}
+                <em class="mention-chip">@{{ comment.mention_name }}</em>
+              {% endif %}
+            </div>
+            <div class="comment-actions">
+            {% if commentable %}
+              <button class="comment-action" type="button" data-toggle-comment-panel="reply-{{ comment.id }}">回复</button>
+            {% endif %}
+            {% if comment.can_edit %}
+              <button class="comment-action" type="button" data-toggle-comment-panel="edit-{{ comment.id }}">编辑</button>
             {% endif %}
             {% if comment.can_delete %}
               <form class="inline-delete" method="post" action="/logs/{{ log.id }}/comments/{{ comment.id }}/delete?{{ query_user }}" onsubmit="return confirm('确认删除这条评论？相关回复和附件也会删除。')">
-                <button class="link-danger" type="submit">删除</button>
+                <button class="comment-action danger-action" type="submit">删除</button>
               </form>
             {% endif %}
+            </div>
           </header>
-          <p>{{ comment.content }}</p>
+          <p class="comment-body">{{ comment.content }}</p>
           {% if comment.attachments %}
             <div class="attachments">
               {% for attachment in comment.attachments %}
@@ -182,8 +263,7 @@
           {% endif %}
 
           {% if commentable %}
-            <details class="reply-box">
-              <summary>回复</summary>
+            <div class="comment-panel is-hidden" data-comment-panel="reply-{{ comment.id }}">
               <form class="comment-form compact" method="post" action="/logs/{{ log.id }}/comments/{{ comment.id }}/reply?{{ query_user }}" enctype="multipart/form-data">
                 <label>
                   回复内容
@@ -208,31 +288,86 @@
                 </div>
                 <button type="submit">提交回复</button>
               </form>
-            </details>
+            </div>
+          {% endif %}
+
+          {% if comment.can_edit %}
+            <div class="comment-panel is-hidden" data-comment-panel="edit-{{ comment.id }}">
+              <form class="comment-form compact" method="post" action="/logs/{{ log.id }}/comments/{{ comment.id }}/edit?{{ query_user }}">
+                <label>
+                  编辑内容
+                  <textarea name="content" rows="2" required>{{ comment.content }}</textarea>
+                </label>
+                <label>
+                  @用户
+                  <select name="mention_user_id">
+                    <option value="">No mention</option>
+                    {% for item in users %}
+                      {% if item.id != user.id %}
+                        <option value="{{ item.id }}" {% if comment.mention_user_id == item.id %}selected{% endif %}>{{ item.name }}</option>
+                      {% endif %}
+                    {% endfor %}
+                  </select>
+                </label>
+                <button type="submit">保存编辑</button>
+              </form>
+            </div>
           {% endif %}
 
           {% if comment.replies %}
             <div class="reply-list">
               {% for reply in comment.replies %}
-                <article class="comment-item reply-item">
+                <article class="comment-item reply-item {% if reply.mentioned_current_user %}is-mentioned{% endif %}" data-comment-item data-author-id="{{ reply.author_id }}" data-mentioned-id="{{ reply.mention_user_id or '' }}">
                   <header>
-                    <strong>{{ reply.author_name }}</strong>
-                    <span>{{ reply.created_at }}</span>
-                    {% if reply.mention_name %}
-                      <em>@{{ reply.mention_name }}</em>
+                    <div class="comment-meta">
+                      <strong>{{ reply.author_name }}</strong>
+                      <span>{{ reply.created_at }}</span>
+                      {% if reply.edited_at %}
+                        <span>已编辑 {{ reply.edited_at }}</span>
+                      {% endif %}
+                      {% if reply.mention_name %}
+                        <em class="mention-chip">@{{ reply.mention_name }}</em>
+                      {% endif %}
+                    </div>
+                    <div class="comment-actions">
+                    {% if reply.can_edit %}
+                      <button class="comment-action" type="button" data-toggle-comment-panel="edit-{{ reply.id }}">编辑</button>
                     {% endif %}
                     {% if reply.can_delete %}
                       <form class="inline-delete" method="post" action="/logs/{{ log.id }}/comments/{{ reply.id }}/delete?{{ query_user }}" onsubmit="return confirm('确认删除这条回复？')">
-                        <button class="link-danger" type="submit">删除</button>
+                        <button class="comment-action danger-action" type="submit">删除</button>
                       </form>
                     {% endif %}
+                    </div>
                   </header>
-                  <p>{{ reply.content }}</p>
+                  <p class="comment-body">{{ reply.content }}</p>
                   {% if reply.attachments %}
                     <div class="attachments">
                       {% for attachment in reply.attachments %}
                         <a href="/comment-attachments/{{ attachment.stored_name }}" target="_blank">{{ attachment.original_name }}</a>
                       {% endfor %}
+                    </div>
+                  {% endif %}
+                  {% if reply.can_edit %}
+                    <div class="comment-panel is-hidden" data-comment-panel="edit-{{ reply.id }}">
+                      <form class="comment-form compact" method="post" action="/logs/{{ log.id }}/comments/{{ reply.id }}/edit?{{ query_user }}">
+                        <label>
+                          编辑内容
+                          <textarea name="content" rows="2" required>{{ reply.content }}</textarea>
+                        </label>
+                        <label>
+                          @用户
+                          <select name="mention_user_id">
+                            <option value="">No mention</option>
+                            {% for item in users %}
+                              {% if item.id != user.id %}
+                                <option value="{{ item.id }}" {% if reply.mention_user_id == item.id %}selected{% endif %}>{{ item.name }}</option>
+                              {% endif %}
+                            {% endfor %}
+                          </select>
+                        </label>
+                        <button type="submit">保存编辑</button>
+                      </form>
                     </div>
                   {% endif %}
                 </article>
@@ -248,5 +383,140 @@
       </div>
     {% endif %}
   </div>
+
+  <div class="empty compact-empty is-hidden" data-comment-filter-empty>
+    <h2>没有符合筛选条件的协作记录</h2>
+    <p>可以切换筛选条件查看全部记录。</p>
+  </div>
+
+  {% if commentable %}
+    <form class="comment-form new-comment-form" method="post" action="/logs/{{ log.id }}/comments?{{ query_user }}" enctype="multipart/form-data">
+      <h2>新增协作记录</h2>
+      <label>
+        记录内容
+        <textarea name="content" rows="3" required></textarea>
+      </label>
+      <div class="comment-tools">
+        <label>
+          @用户
+          <select name="mention_user_id">
+            <option value="">No mention</option>
+            {% for item in users %}
+              {% if item.id != user.id %}
+                <option value="{{ item.id }}">{{ item.name }}</option>
+              {% endif %}
+            {% endfor %}
+          </select>
+        </label>
+        <label>
+          附件
+          <input type="file" name="attachment">
+        </label>
+      </div>
+      <div class="form-actions inline">
+        <button type="submit">新增协作记录</button>
+      </div>
+    </form>
+  {% else %}
+    <div class="readonly-note">Agent 只读，不能新增、编辑或回复协作记录。</div>
+  {% endif %}
 </section>
+
+<script>
+  (() => {
+    const currentUserId = '{{ user.id }}';
+    const filterButtons = document.querySelectorAll('[data-comment-filter]');
+    const commentItems = Array.from(document.querySelectorAll('[data-comment-item]'));
+    const filterEmpty = document.querySelector('[data-comment-filter-empty]');
+    const panelButtons = document.querySelectorAll('[data-toggle-comment-panel]');
+    const imageDialog = document.querySelector('[data-image-dialog]');
+    const imageDialogImg = document.querySelector('[data-image-dialog-img]');
+    let imageScale = 1;
+
+    function itemMatches(item, mode) {
+      const isMine = item.dataset.authorId === currentUserId;
+      const mentionedMe = item.dataset.mentionedId === currentUserId;
+      return mode === 'all' || (mode === 'mine' && isMine) || (mode === 'mentioned' && mentionedMe);
+    }
+
+    function applyCommentFilter(mode) {
+      let visibleCount = 0;
+      commentItems.forEach((item) => {
+        const childItems = Array.from(item.querySelectorAll('[data-comment-item]'));
+        const visible = itemMatches(item, mode) || childItems.some((child) => itemMatches(child, mode));
+        item.classList.toggle('is-hidden', !visible);
+        if (visible && !item.closest('.reply-list')) visibleCount += 1;
+      });
+      commentItems.forEach((item) => {
+        const isMine = item.dataset.authorId === currentUserId;
+        const mentionedMe = item.dataset.mentionedId === currentUserId;
+        const visible = mode === 'all' || (mode === 'mine' && isMine) || (mode === 'mentioned' && mentionedMe);
+        if (item.closest('.reply-list')) item.classList.toggle('is-hidden', !visible);
+      });
+      filterEmpty?.classList.toggle('is-hidden', visibleCount !== 0 || commentItems.length === 0);
+      filterButtons.forEach((button) => {
+        button.classList.toggle('is-selected', button.dataset.commentFilter === mode);
+      });
+    }
+
+    filterButtons.forEach((button) => {
+      button.addEventListener('click', () => applyCommentFilter(button.dataset.commentFilter));
+    });
+
+    panelButtons.forEach((button) => {
+      button.addEventListener('click', () => {
+        const item = button.closest('[data-comment-item]');
+        const panel = item?.querySelector(`[data-comment-panel="${button.dataset.toggleCommentPanel}"]`);
+        if (!item || !panel) return;
+        const willOpen = panel.classList.contains('is-hidden');
+        item.querySelectorAll('[data-comment-panel]').forEach((target) => target.classList.add('is-hidden'));
+        item.querySelectorAll('[data-toggle-comment-panel]').forEach((target) => target.classList.remove('is-selected'));
+        if (willOpen) {
+          panel.classList.remove('is-hidden');
+          button.classList.add('is-selected');
+        }
+      });
+    });
+
+    function setImageScale(scale) {
+      imageScale = Math.max(0.25, Math.min(scale, 5));
+      if (imageDialogImg) imageDialogImg.style.transform = `scale(${imageScale})`;
+    }
+
+    function closeImageDialog() {
+      if (imageDialog) imageDialog.hidden = true;
+    }
+
+    document.querySelectorAll('.rich-view img').forEach((image) => {
+      image.addEventListener('click', () => {
+        if (!imageDialog || !imageDialogImg) return;
+        imageDialogImg.src = image.src;
+        setImageScale(1);
+        imageDialog.hidden = false;
+      });
+    });
+
+    document.querySelectorAll('[data-image-dialog-close]').forEach((button) => {
+      button.addEventListener('click', closeImageDialog);
+    });
+
+    document.querySelectorAll('[data-image-zoom]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const action = button.dataset.imageZoom;
+        if (action === 'in') setImageScale(imageScale + 0.25);
+        if (action === 'out') setImageScale(imageScale - 0.25);
+        if (action === 'fit') setImageScale(1);
+      });
+    });
+
+    document.querySelector('.image-dialog-stage')?.addEventListener('wheel', (event) => {
+      event.preventDefault();
+      setImageScale(imageScale + (event.deltaY < 0 ? 0.12 : -0.12));
+    }, { passive: false });
+
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') closeImageDialog();
+    });
+  })();
+</script>
 {% endblock %}

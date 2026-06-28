@@ -8,14 +8,14 @@
 - Web 框架：FastAPI
 - 页面模板：Jinja2
 - 数据库：SQLite
-- 当前实现范围：阶段 1 和阶段 2
+- 当前实现范围：日志、评论协作、导出、图片记录、基础数据文件台账
 
 ## 启动
 
 在项目目录运行：
 
 ```powershell
-conda run -n byw_py314 uvicorn app:app --host 127.0.0.1 --port 8000 --reload
+conda run -n byw_py314 uvicorn app:app --host 127.0.0.1 --port 28020 --reload
 ```
 
 也可以双击或运行：
@@ -27,8 +27,13 @@ conda run -n byw_py314 uvicorn app:app --host 127.0.0.1 --port 8000 --reload
 浏览器访问：
 
 ```text
-http://127.0.0.1:8000
+http://127.0.0.1:28020
 ```
+
+启动日志：
+
+- 标准输出：`server.out.log`
+- 错误输出：`server.err.log`
 
 ## 当前内置角色
 
@@ -46,6 +51,10 @@ http://127.0.0.1:8000
 - 新建声波作业日志。
 - 日志详情。
 - 日志编辑。
+- Markdown / Word 导出。
+- 过程记录富文本图片、图注、多图网格和图片浏览。
+- 评论、回复、@、附件、编辑和删除。
+- 数据文件上传、关联日志、筛选和下载。
 - 简报信息必填校验。
 - 日志归属负责人。
 - 普通用户、管理员、Agent 基础权限。

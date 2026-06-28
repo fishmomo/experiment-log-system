@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}试验日志记录系统{% endblock %}</title>
-  <link rel="stylesheet" href="{{ url_for('static', path='styles.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', path='styles.css') }}?v={{ asset_version }}">
 </head>
 <body>
   <header class="topbar">
@@ -14,8 +14,8 @@
         <span>试验日志记录系统</span>
       </a>
       <nav class="primary-nav" aria-label="主导航">
-        <a class="is-active" href="/?{{ query_user }}">日志台账</a>
-        <span>数据文件</span>
+        <a class="{% if current_path == '/' %}is-active{% endif %}" href="/?{{ query_user }}">日志台账</a>
+        <a class="{% if current_path.startswith('/files') %}is-active{% endif %}" href="/files?{{ query_user }}">数据文件</a>
         <span>公告栏</span>
       </nav>
       <span class="stage">日志主流程</span>
@@ -66,6 +66,10 @@
       <section>
         <h2>日志功能</h2>
         <p>支持无人机飞行日志、声波作业日志；详情页可导出 Markdown 和 Word 文件。</p>
+      </section>
+      <section>
+        <h2>数据文件</h2>
+        <p>可上传试验相关数据文件，支持关联日志、筛选检索和下载。</p>
       </section>
       <section>
         <h2>过程记录</h2>

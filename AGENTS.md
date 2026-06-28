@@ -31,7 +31,7 @@
 或：
 
 ```powershell
-conda run -n byw_py314 uvicorn app:app --host 127.0.0.1 --port 8000 --reload
+conda run -n byw_py314 uvicorn app:app --host 127.0.0.1 --port 28020 --reload
 ```
 
 ## 校验命令

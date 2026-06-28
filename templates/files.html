@@ -1,0 +1,129 @@
+{% extends "base.html" %}
+
+{% block title %}数据文件 - 试验日志记录系统{% endblock %}
+
+{% block content %}
+<section class="page-head">
+  <div>
+    <span class="eyebrow">资料台账</span>
+    <h1>数据文件</h1>
+    <p>上传、关联和下载试验相关数据文件。</p>
+  </div>
+</section>
+
+<section class="summary-strip">
+  <div><span>文件总数</span><strong>{{ files | length }}</strong></div>
+  <div><span>当前角色</span><strong>{{ user.name }}</strong></div>
+  <div><span>上传权限</span><strong>{% if can_upload_file %}可上传{% else %}只读{% endif %}</strong></div>
+</section>
+
+{% if can_upload_file %}
+  <section class="panel upload-panel">
+    <h2>上传数据文件</h2>
+    <form class="file-upload-form" method="post" action="/files/upload?{{ query_user }}" enctype="multipart/form-data">
+      <label>
+        关联日志
+        <select name="log_id">
+          <option value="">不关联日志</option>
+          {% for log in logs %}
+            <option value="{{ log.id }}">{{ log.title }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label>
+        文件
+        <input type="file" name="file" required>
+      </label>
+      <button type="submit">上传文件</button>
+    </form>
+    <p class="field-hint">单文件限制 {{ max_file_size_mb }}MB；同名文件会自动保存为独立文件。</p>
+  </section>
+{% endif %}
+
+<section class="workspace-toolbar" aria-label="文件筛选">
+  <form class="file-filter-form" method="get" action="/files">
+    <input type="hidden" name="user_id" value="{{ user.id }}">
+    <label>
+      文件名或日志
+      <input type="search" name="q" value="{{ filters.q }}" placeholder="输入文件名或关联日志">
+    </label>
+    <label>
+      类型
+      <select name="content_type">
+        <option value="" {% if not filters.content_type %}selected{% endif %}>全部类型</option>
+        <option value="image/" {% if filters.content_type == "image/" %}selected{% endif %}>图片</option>
+        <option value="text/" {% if filters.content_type == "text/" %}selected{% endif %}>文本</option>
+        <option value="application/" {% if filters.content_type == "application/" %}selected{% endif %}>文档/数据</option>
+      </select>
+    </label>
+    <label>
+      上传日期
+      <input type="date" name="date" value="{{ filters.date }}">
+    </label>
+    <button type="submit">筛选</button>
+  </form>
+</section>
+
+<section class="panel">
+  {% if files %}
+    <div class="data-file-list management-file-list">
+      {% for file in files %}
+        <article class="data-file-card is-management">
+          <div class="data-file-info-row">
+            <div class="file-type-badge">{{ file.type_label or "数据" }}</div>
+            <div class="data-file-main">
+              <h3 title="{{ file.original_name }}">{{ file.original_name }}</h3>
+              <div class="data-file-meta">
+                <span>{{ file.size_text }}</span>
+                <span>{{ file.uploader_name }}</span>
+                <span>{{ file.created_at }}</span>
+              </div>
+            </div>
+            <div class="data-file-linked-log">
+              <span>关联日志</span>
+              {% if file.log_id %}
+                <a href="/logs/{{ file.log_id }}?{{ query_user }}">{{ file.log_title }}</a>
+              {% else %}
+                <em>未关联</em>
+              {% endif %}
+            </div>
+          </div>
+          <div class="management-file-toolbar">
+            <div class="file-actions data-file-actions management-file-actions">
+              {% if file.can_download %}
+                <a class="table-link" href="/files/{{ file.id }}/download?{{ query_user }}">下载</a>
+              {% endif %}
+            </div>
+            {% if file.can_update_log %}
+              <form class="inline-file-form" method="post" action="/files/{{ file.id }}/log?{{ query_user }}&next=/files%3F{{ query_user }}">
+                <span>关联到</span>
+                <select name="log_id" aria-label="关联日志">
+                  {% if file.can_unlink %}
+                    <option value="" {% if not file.log_id %}selected{% endif %}>不关联</option>
+                  {% endif %}
+                  {% for log in file.manageable_logs %}
+                    <option value="{{ log.id }}" {% if file.log_id == log.id %}selected{% endif %}>{{ log.title }}</option>
+                  {% endfor %}
+                </select>
+                <button type="submit">保存</button>
+              </form>
+            {% endif %}
+            <div class="file-actions data-file-actions management-file-actions">
+              {% if file.can_delete %}
+                <form class="inline-delete" method="post" action="/files/{{ file.id }}/delete?{{ query_user }}&next=/files%3F{{ query_user }}" onsubmit="return confirm('确认删除这个数据文件？删除后不可恢复。')">
+                  <button class="comment-action danger-action" type="submit">删除</button>
+                </form>
+              {% endif %}
+            </div>
+          </div>
+        </article>
+      {% endfor %}
+    </div>
+  {% else %}
+    <div class="empty compact-empty">
+      <h2>暂无数据文件</h2>
+      <p>上传试验数据文件后，会在这里形成资料台账。</p>
+    </div>
+  {% endif %}
+</section>
+{% endblock %}
