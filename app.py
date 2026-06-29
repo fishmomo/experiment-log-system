@@ -13,7 +13,7 @@ from html.parser import HTMLParser
 from io import BytesIO
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, quote
+from urllib.parse import parse_qs, parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -29,6 +29,8 @@ PROCESS_IMAGES_DIR = DATA_DIR / "process_images"
 DATA_FILES_DIR = DATA_DIR / "data_files"
 MAX_DATA_FILE_SIZE = 500 * 1024 * 1024
 MAX_DAILY_UPLOADS = 20
+TEMP_AGENT_WRITE_API_ENABLED = True
+AGENT_API_USER_ID = 6
 
 COMMENT_ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
 PROCESS_IMAGES_DIR.mkdir(parents=True, exist_ok=True)
@@ -44,8 +46,10 @@ templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 USERS = [
     {"id": 1, "name": "用户1", "role": "user"},
     {"id": 2, "name": "用户2", "role": "user"},
-    {"id": 3, "name": "管理员", "role": "admin"},
-    {"id": 4, "name": "Agent", "role": "agent"},
+    {"id": 3, "name": "用户3", "role": "user"},
+    {"id": 4, "name": "用户4", "role": "user"},
+    {"id": 5, "name": "管理员", "role": "admin"},
+    {"id": 6, "name": "Agent", "role": "agent"},
 ]
 
 LOG_TYPES = {
@@ -172,6 +176,18 @@ def init_db() -> None:
         )
         conn.execute(
             """
+            CREATE TABLE IF NOT EXISTS comment_reads (
+                comment_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                read_at TEXT NOT NULL,
+                PRIMARY KEY(comment_id, user_id),
+                FOREIGN KEY(comment_id) REFERENCES comments(id) ON DELETE CASCADE,
+                FOREIGN KEY(user_id) REFERENCES users(id)
+            )
+            """
+        )
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS data_files (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 log_id INTEGER,
@@ -186,6 +202,20 @@ def init_db() -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS announcements (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL,
+                author_id INTEGER NOT NULL,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(author_id) REFERENCES users(id)
+            )
+            """
+        )
         for user in USERS:
             conn.execute(
                 """
@@ -196,6 +226,7 @@ def init_db() -> None:
                 user,
             )
         migrate_process_record_images(conn)
+        sanitize_existing_process_records(conn)
 
 
 @app.on_event("startup")
@@ -214,6 +245,22 @@ def row_to_log(row: sqlite3.Row | None) -> dict[str, Any] | None:
     data["fields"] = json.loads(data.pop("fields_json") or "{}")
     data["type_label"] = LOG_TYPES[data["log_type"]]["label"]
     return data
+
+
+def log_to_api(log: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": log["id"],
+        "log_type": log["log_type"],
+        "type_label": log["type_label"],
+        "title": log["title"],
+        "creator_id": log["creator_id"],
+        "creator_name": log.get("creator_name"),
+        "owner_id": log["owner_id"],
+        "owner_name": log.get("owner_name"),
+        "fields": log["fields"],
+        "created_at": log["created_at"],
+        "updated_at": log["updated_at"],
+    }
 
 
 def row_to_comment(row: sqlite3.Row) -> dict[str, Any]:
@@ -252,6 +299,8 @@ def context(request: Request, extra: dict[str, Any] | None = None) -> dict[str, 
         "query_user": f"user_id={user['id']}",
         "current_path": request.url.path,
         "asset_version": int(stylesheet_path.stat().st_mtime),
+        "mention_notice_count": unread_mention_notification_count(user),
+        "announcement_notice_count": unread_mention_notification_count(user),
     }
     if extra:
         data.update(extra)
@@ -280,6 +329,75 @@ def can_edit_comment(user: dict[str, Any], comment: dict[str, Any]) -> bool:
 
 def can_upload_data_file(user: dict[str, Any]) -> bool:
     return user["role"] != "agent"
+
+
+def can_manage_announcements(user: dict[str, Any]) -> bool:
+    return user["role"] == "admin"
+
+
+def unread_mention_notification_count(user: dict[str, Any]) -> int:
+    with get_db() as conn:
+        row = conn.execute(
+            """
+            SELECT COUNT(*) AS count
+            FROM comments
+            LEFT JOIN comment_reads
+              ON comment_reads.comment_id = comments.id
+             AND comment_reads.user_id = comments.mention_user_id
+            WHERE comments.mention_user_id = ?
+              AND comment_reads.comment_id IS NULL
+            """,
+            (user["id"],),
+        ).fetchone()
+    return int(row["count"] if row else 0)
+
+
+def mention_notifications_for(user: dict[str, Any], limit: int = 50) -> list[dict[str, Any]]:
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                comments.id,
+                comments.log_id,
+                comments.parent_id,
+                comments.content,
+                comments.created_at,
+                comment_reads.read_at,
+                author.name AS author_name,
+                logs.title AS log_title
+            FROM comments
+            LEFT JOIN comment_reads
+              ON comment_reads.comment_id = comments.id
+             AND comment_reads.user_id = ?
+            JOIN users author ON author.id = comments.author_id
+            JOIN logs ON logs.id = comments.log_id
+            WHERE comments.mention_user_id = ?
+            ORDER BY comment_reads.read_at IS NOT NULL ASC, comments.created_at DESC, comments.id DESC
+            LIMIT ?
+            """,
+            (user["id"], user["id"], limit),
+        ).fetchall()
+    notifications = []
+    for row in rows:
+        item = dict(row)
+        item["is_read"] = bool(item.get("read_at"))
+        notifications.append(item)
+    return notifications
+
+
+def announcements_for(user: dict[str, Any]) -> list[dict[str, Any]]:
+    where_sql = "" if can_manage_announcements(user) else "WHERE announcements.is_active = 1"
+    with get_db() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT announcements.*, users.name AS author_name
+            FROM announcements
+            JOIN users ON users.id = announcements.author_id
+            {where_sql}
+            ORDER BY announcements.is_active DESC, announcements.updated_at DESC, announcements.id DESC
+            """
+        ).fetchall()
+    return [dict(row) for row in rows]
 
 
 def format_file_size(size: int) -> str:
@@ -320,6 +438,16 @@ def data_file_filters_from_request(request: Request) -> dict[str, str]:
         "log_id": request.query_params.get("log_id", "").strip(),
         "date": request.query_params.get("date", "").strip(),
     }
+
+
+def parse_optional_log_id(raw: Any) -> int | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="日志 ID 无效") from None
 
 
 def data_files_for(filters: dict[str, str] | None = None, log_id: int | None = None) -> list[dict[str, Any]]:
@@ -467,6 +595,27 @@ def file_action_redirect(request: Request, fallback: str = "/files") -> str:
     return f"{fallback}?user_id={current_user(request)['id']}"
 
 
+def append_query_param(url: str, key: str, value: str) -> str:
+    parts = urlsplit(url)
+    params = [(name, item) for name, item in parse_qsl(parts.query, keep_blank_values=True) if name != key]
+    params.append((key, value))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(params), parts.fragment))
+
+
+def file_error_redirect(request: Request, message: str, log_id: int | None = None) -> RedirectResponse:
+    user = current_user(request)
+    target = file_action_redirect(request)
+    if not request.query_params.get("next"):
+        target = f"/logs/{log_id}?user_id={user['id']}#data-files" if log_id else f"/files?user_id={user['id']}"
+    return RedirectResponse(append_query_param(target, "file_error", message), status_code=303)
+
+
+def agent_api_user() -> dict[str, Any]:
+    if not TEMP_AGENT_WRITE_API_ENABLED:
+        raise HTTPException(status_code=404, detail="临时 Agent API 已关闭")
+    return get_user(AGENT_API_USER_ID)
+
+
 def parse_form_body(body: bytes) -> dict[str, str]:
     parsed = parse_qs(body.decode("utf-8"), keep_blank_values=True)
     return {key: values[-1] if values else "" for key, values in parsed.items()}
@@ -504,6 +653,32 @@ def build_log_payload(log_type: str, form: dict[str, str]) -> dict[str, str]:
         payload["frequency"] = "；".join(row["frequency"] for row in rows if row["frequency"])
         payload["period"] = "；".join(row["period"] for row in rows if row["period"])
     return payload
+
+
+def api_form_from_log_payload(log: dict[str, Any], payload: dict[str, Any]) -> tuple[dict[str, str], int]:
+    fields_payload = payload.get("fields", {})
+    if fields_payload is None:
+        fields_payload = {}
+    if not isinstance(fields_payload, dict):
+        raise HTTPException(status_code=400, detail="fields 必须是对象")
+    form: dict[str, str] = {}
+    for field_name, _, _ in fields_for(log["log_type"]):
+        value = fields_payload[field_name] if field_name in fields_payload else log["fields"].get(field_name, "")
+        form[field_name] = "" if value is None else str(value)
+    if log["log_type"] == "sound_wave":
+        raw_rows = fields_payload.get("frequency_period_rows", log["fields"].get("frequency_period_rows", "[]"))
+        if isinstance(raw_rows, list):
+            form["frequency_period_rows"] = json.dumps(raw_rows, ensure_ascii=False)
+        else:
+            form["frequency_period_rows"] = str(raw_rows or "[]")
+    owner_id = payload.get("owner_id", log["owner_id"])
+    try:
+        owner_id = int(owner_id)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="owner_id 必须是有效用户 ID") from None
+    get_user(owner_id)
+    form["owner_id"] = str(owner_id)
+    return form, owner_id
 
 
 def frequency_period_rows_from_raw(raw: str) -> list[dict[str, str]]:
@@ -648,13 +823,141 @@ def html_to_text(value: str) -> str:
     return "\n".join(line.strip() for line in text.splitlines() if line.strip()) or "未填写"
 
 
+ALLOWED_RICH_TAGS = {"div", "p", "br", "strong", "b", "em", "i", "u", "ul", "ol", "li", "figure", "figcaption", "img", "span"}
+VOID_RICH_TAGS = {"br", "img"}
+BLOCKED_RICH_TAGS = {"script", "style", "iframe", "object", "embed", "svg", "math", "link", "meta"}
+ALLOWED_RICH_CLASSES = {"image-grid", "image-caption", "grid-image"}
+
+
+def sanitize_rich_class(value: str) -> str:
+    classes = [item for item in value.split() if item in ALLOWED_RICH_CLASSES]
+    return " ".join(classes)
+
+
+def sanitize_rich_style(value: str) -> str:
+    output = []
+    for item in value.split(";"):
+        if ":" not in item:
+            continue
+        name, raw_value = [part.strip().lower() for part in item.split(":", 1)]
+        if name == "width":
+            match = re.fullmatch(r"(\d{1,4})px", raw_value)
+            if match:
+                width = max(120, min(int(match.group(1)), 760))
+                output.append(f"width: {width}px")
+        elif name == "max-width" and raw_value == "100%":
+            output.append("max-width: 100%")
+    return "; ".join(output)
+
+
+def sanitize_rich_src(value: str) -> str:
+    src = value.strip()
+    if src.startswith("/process-images/"):
+        return src
+    if re.match(r"^data:image/(png|jpeg|jpg|gif|webp);base64,[a-z0-9+/=\s]+$", src, flags=re.I):
+        return src
+    return ""
+
+
+class RichHtmlSanitizer(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.parts: list[str] = []
+        self.blocked_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        if tag in BLOCKED_RICH_TAGS:
+            self.blocked_depth += 1
+            return
+        if self.blocked_depth or tag not in ALLOWED_RICH_TAGS:
+            return
+        clean_attrs = self.clean_attrs(tag, attrs)
+        attrs_text = "".join(f' {name}="{escape(value, quote=True)}"' for name, value in clean_attrs)
+        self.parts.append(f"<{tag}{attrs_text}>")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag in BLOCKED_RICH_TAGS and self.blocked_depth:
+            self.blocked_depth -= 1
+            return
+        if self.blocked_depth or tag not in ALLOWED_RICH_TAGS or tag in VOID_RICH_TAGS:
+            return
+        self.parts.append(f"</{tag}>")
+
+    def handle_data(self, data: str) -> None:
+        if not self.blocked_depth:
+            self.parts.append(escape(data))
+
+    def handle_entityref(self, name: str) -> None:
+        if not self.blocked_depth:
+            self.parts.append(f"&{name};")
+
+    def handle_charref(self, name: str) -> None:
+        if not self.blocked_depth:
+            self.parts.append(f"&#{name};")
+
+    def clean_attrs(self, tag: str, attrs: list[tuple[str, str | None]]) -> list[tuple[str, str]]:
+        output = []
+        for raw_name, raw_value in attrs:
+            name = raw_name.lower()
+            value = raw_value or ""
+            if name.startswith("on"):
+                continue
+            if name == "class":
+                class_value = sanitize_rich_class(value)
+                if class_value:
+                    output.append((name, class_value))
+            elif name == "style":
+                style_value = sanitize_rich_style(value)
+                if style_value:
+                    output.append((name, style_value))
+            elif tag == "img" and name == "src":
+                src_value = sanitize_rich_src(value)
+                if src_value:
+                    output.append((name, src_value))
+            elif tag == "img" and name in {"alt", "title"}:
+                output.append((name, value[:120]))
+            elif tag == "img" and name in {"draggable", "data-grid"}:
+                output.append((name, value[:12]))
+            elif tag == "img" and name in {"width", "height"} and value.isdigit():
+                output.append((name, str(max(1, min(int(value), 1200)))))
+        return output
+
+    def html(self) -> str:
+        return "".join(self.parts)
+
+
 def sanitize_process_record_html(value: str) -> str:
-    html = value or ""
-    html = re.sub(r"<\s*script[^>]*>.*?<\s*/\s*script\s*>", "", html, flags=re.I | re.S)
-    html = re.sub(r"\son\w+\s*=\s*(['\"]).*?\1", "", html, flags=re.I | re.S)
-    html = re.sub(r"\son\w+\s*=\s*[^\s>]+", "", html, flags=re.I)
-    html = re.sub(r"javascript:", "", html, flags=re.I)
-    return html
+    parser = RichHtmlSanitizer()
+    parser.feed(value or "")
+    return parser.html()
+
+
+def sanitize_form_display_values(values: dict[str, str]) -> dict[str, str]:
+    display_values = dict(values)
+    if "process_record" in display_values:
+        display_values["process_record"] = sanitize_process_record_html(display_values["process_record"])
+    return display_values
+
+
+def sanitize_existing_process_records(conn: sqlite3.Connection) -> None:
+    rows = conn.execute("SELECT id, fields_json FROM logs WHERE fields_json LIKE ?", ("%process_record%",)).fetchall()
+    for row in rows:
+        try:
+            fields = json.loads(row["fields_json"])
+        except json.JSONDecodeError:
+            continue
+        original = fields.get("process_record")
+        if not isinstance(original, str) or not original:
+            continue
+        clean = sanitize_process_record_html(original)
+        if clean != original:
+            fields["process_record"] = clean
+            conn.execute("UPDATE logs SET fields_json = ? WHERE id = ?", (json.dumps(fields, ensure_ascii=False), row["id"]))
 
 
 def field_text(fields: dict[str, Any], name: str) -> str:
@@ -1149,6 +1452,106 @@ def index(request: Request) -> HTMLResponse:
     return templates.TemplateResponse(request, "index.html", context(request, {"logs": logs, "can_create": user["role"] != "agent"}))
 
 
+@app.get("/announcements", response_class=HTMLResponse)
+def announcements_page(request: Request) -> HTMLResponse:
+    user = current_user(request)
+    unread_count = unread_mention_notification_count(user)
+    return templates.TemplateResponse(
+        request,
+        "announcements.html",
+        context(
+            request,
+            {
+                "announcements": announcements_for(user),
+                "mention_notifications": mention_notifications_for(user),
+                "unread_mention_count": unread_count,
+                "can_manage_announcements": can_manage_announcements(user),
+            },
+        ),
+    )
+
+
+@app.post("/announcements")
+async def create_announcement(request: Request) -> RedirectResponse:
+    user = current_user(request)
+    if not can_manage_announcements(user):
+        raise HTTPException(status_code=403, detail="没有发布公告的权限")
+    form = await request.form()
+    title = str(form.get("title") or "").strip()
+    content = str(form.get("content") or "").strip()
+    if not title or not content:
+        raise HTTPException(status_code=400, detail="公告标题和内容不能为空")
+    timestamp = now_text()
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO announcements (title, content, author_id, is_active, created_at, updated_at)
+            VALUES (?, ?, ?, 1, ?, ?)
+            """,
+            (title, content, user["id"], timestamp, timestamp),
+        )
+    return RedirectResponse(f"/announcements?user_id={user['id']}", status_code=303)
+
+
+@app.post("/announcements/{announcement_id}/edit")
+async def edit_announcement(request: Request, announcement_id: int) -> RedirectResponse:
+    user = current_user(request)
+    if not can_manage_announcements(user):
+        raise HTTPException(status_code=403, detail="没有编辑公告的权限")
+    form = await request.form()
+    title = str(form.get("title") or "").strip()
+    content = str(form.get("content") or "").strip()
+    if not title or not content:
+        raise HTTPException(status_code=400, detail="公告标题和内容不能为空")
+    with get_db() as conn:
+        row = conn.execute("SELECT id FROM announcements WHERE id = ?", (announcement_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="公告不存在")
+        conn.execute(
+            "UPDATE announcements SET title = ?, content = ?, updated_at = ? WHERE id = ?",
+            (title, content, now_text(), announcement_id),
+        )
+    return RedirectResponse(f"/announcements?user_id={user['id']}", status_code=303)
+
+
+@app.post("/announcements/{announcement_id}/toggle")
+def toggle_announcement(request: Request, announcement_id: int) -> RedirectResponse:
+    user = current_user(request)
+    if not can_manage_announcements(user):
+        raise HTTPException(status_code=403, detail="没有撤回或恢复公告的权限")
+    with get_db() as conn:
+        row = conn.execute("SELECT is_active FROM announcements WHERE id = ?", (announcement_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="公告不存在")
+        next_active = 0 if row["is_active"] else 1
+        conn.execute(
+            "UPDATE announcements SET is_active = ?, updated_at = ? WHERE id = ?",
+            (next_active, now_text(), announcement_id),
+        )
+    return RedirectResponse(f"/announcements?user_id={user['id']}", status_code=303)
+
+
+@app.post("/announcements/mentions/{comment_id}/read")
+def read_mention_notification(request: Request, comment_id: int) -> RedirectResponse:
+    user = current_user(request)
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT id FROM comments WHERE id = ? AND mention_user_id = ?",
+            (comment_id, user["id"]),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="协作记录不存在或未提到当前用户")
+        conn.execute(
+            """
+            INSERT INTO comment_reads (comment_id, user_id, read_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(comment_id, user_id) DO UPDATE SET read_at = excluded.read_at
+            """,
+            (comment_id, user["id"], now_text()),
+        )
+    return RedirectResponse(f"/announcements?user_id={user['id']}", status_code=303)
+
+
 @app.get("/files", response_class=HTMLResponse)
 def files_page(request: Request) -> HTMLResponse:
     user = current_user(request)
@@ -1167,6 +1570,7 @@ def files_page(request: Request) -> HTMLResponse:
                 "logs": [dict(row) for row in logs],
                 "can_upload_file": can_upload_data_file(user),
                 "max_file_size_mb": MAX_DATA_FILE_SIZE // (1024 * 1024),
+                "file_error": request.query_params.get("file_error", ""),
             },
         ),
     )
@@ -1176,26 +1580,35 @@ def files_page(request: Request) -> HTMLResponse:
 async def upload_data_file(request: Request) -> RedirectResponse:
     user = current_user(request)
     if not can_upload_data_file(user):
-        raise HTTPException(status_code=403, detail="Agent 只读，不能上传文件")
+        return file_error_redirect(request, "Agent 只读，不能上传文件")
     form = await request.form()
     upload = form.get("file")
     if upload is None or not getattr(upload, "filename", ""):
-        raise HTTPException(status_code=400, detail="请选择要上传的文件")
-    log_raw = str(form.get("log_id") or "").strip()
-    log_id = int(log_raw) if log_raw else None
+        return file_error_redirect(request, "请选择要上传的文件")
+    try:
+        log_id = parse_optional_log_id(form.get("log_id"))
+    except HTTPException as exc:
+        return file_error_redirect(request, str(exc.detail))
     if log_id:
-        get_log_for_action(log_id)
+        try:
+            get_log_for_action(log_id)
+        except HTTPException:
+            return file_error_redirect(request, "关联日志不存在")
+    original_name = Path(upload.filename).name
     timestamp = now_text()
     today = timestamp[:10]
     with get_db() as conn:
+        existing_file = conn.execute(
+            "SELECT * FROM data_files WHERE uploader_id = ? AND original_name = ?",
+            (user["id"], original_name),
+        ).fetchone()
         count = conn.execute(
             "SELECT COUNT(*) AS count FROM data_files WHERE uploader_id = ? AND date(created_at) = ?",
             (user["id"], today),
         ).fetchone()["count"]
-    if count >= MAX_DAILY_UPLOADS:
-        raise HTTPException(status_code=400, detail=f"每日最多上传 {MAX_DAILY_UPLOADS} 个文件")
+    if not existing_file and count >= MAX_DAILY_UPLOADS:
+        return file_error_redirect(request, f"每日最多上传 {MAX_DAILY_UPLOADS} 个文件", log_id)
 
-    original_name = Path(upload.filename).name
     suffix = Path(original_name).suffix
     stored_name = f"{uuid.uuid4().hex}{suffix}"
     target = DATA_FILES_DIR / stored_name
@@ -1209,17 +1622,31 @@ async def upload_data_file(request: Request) -> RedirectResponse:
             if size > MAX_DATA_FILE_SIZE:
                 file_obj.close()
                 target.unlink(missing_ok=True)
-                raise HTTPException(status_code=400, detail=f"单文件不能超过 {MAX_DATA_FILE_SIZE // (1024 * 1024)}MB")
+                return file_error_redirect(request, f"单文件不能超过 {MAX_DATA_FILE_SIZE // (1024 * 1024)}MB", log_id)
             file_obj.write(chunk)
 
     with get_db() as conn:
-        conn.execute(
-            """
-            INSERT INTO data_files (log_id, uploader_id, original_name, stored_name, size, content_type, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (log_id, user["id"], original_name, stored_name, size, getattr(upload, "content_type", "") or "application/octet-stream", timestamp),
-        )
+        if existing_file:
+            conn.execute(
+                """
+                UPDATE data_files
+                SET log_id = ?, stored_name = ?, size = ?, content_type = ?, created_at = ?
+                WHERE id = ?
+                """,
+                (log_id, stored_name, size, getattr(upload, "content_type", "") or "application/octet-stream", timestamp, existing_file["id"]),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO data_files (log_id, uploader_id, original_name, stored_name, size, content_type, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (log_id, user["id"], original_name, stored_name, size, getattr(upload, "content_type", "") or "application/octet-stream", timestamp),
+            )
+    if existing_file:
+        old_path = DATA_FILES_DIR / existing_file["stored_name"]
+        if old_path != target:
+            old_path.unlink(missing_ok=True)
     redirect_target = f"/logs/{log_id}?user_id={user['id']}#data-files" if log_id else f"/files?user_id={user['id']}"
     return RedirectResponse(redirect_target, status_code=303)
 
@@ -1239,12 +1666,17 @@ def download_data_file(request: Request, file_id: int) -> FileResponse:
 @app.post("/files/{file_id}/log")
 async def update_data_file_log(request: Request, file_id: int) -> RedirectResponse:
     user = current_user(request)
-    file_row = data_file_by_id(file_id)
+    try:
+        file_row = data_file_by_id(file_id)
+    except HTTPException as exc:
+        return file_error_redirect(request, str(exc.detail))
     form = await request.form()
-    log_raw = str(form.get("log_id") or "").strip()
-    log_id = int(log_raw) if log_raw else None
+    try:
+        log_id = parse_optional_log_id(form.get("log_id"))
+    except HTTPException as exc:
+        return file_error_redirect(request, str(exc.detail))
     if not can_update_data_file_log(user, file_row, log_id):
-        raise HTTPException(status_code=403, detail="没有关联或解除关联该文件的权限")
+        return file_error_redirect(request, "没有关联或解除关联该文件的权限")
     with get_db() as conn:
         conn.execute("UPDATE data_files SET log_id = ? WHERE id = ?", (log_id, file_id))
     return RedirectResponse(file_action_redirect(request), status_code=303)
@@ -1253,14 +1685,70 @@ async def update_data_file_log(request: Request, file_id: int) -> RedirectRespon
 @app.post("/files/{file_id}/delete")
 def delete_data_file(request: Request, file_id: int) -> RedirectResponse:
     user = current_user(request)
-    file_row = data_file_by_id(file_id)
+    try:
+        file_row = data_file_by_id(file_id)
+    except HTTPException as exc:
+        return file_error_redirect(request, str(exc.detail))
     if not can_delete_data_file(user, file_row):
-        raise HTTPException(status_code=403, detail="没有删除该文件的权限")
+        return file_error_redirect(request, "没有删除该文件的权限")
     path = DATA_FILES_DIR / file_row["stored_name"]
     with get_db() as conn:
         conn.execute("DELETE FROM data_files WHERE id = ?", (file_id,))
     path.unlink(missing_ok=True)
     return RedirectResponse(file_action_redirect(request), status_code=303)
+
+
+@app.get("/api/agent/logs")
+def agent_api_logs() -> dict[str, Any]:
+    agent_api_user()
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT logs.*, owner.name AS owner_name, creator.name AS creator_name
+            FROM logs
+            JOIN users owner ON owner.id = logs.owner_id
+            JOIN users creator ON creator.id = logs.creator_id
+            ORDER BY logs.updated_at DESC, logs.id DESC
+            """
+        ).fetchall()
+    logs = [
+        log_to_api(row_to_log(row) | {"owner_name": row["owner_name"], "creator_name": row["creator_name"]})
+        for row in rows
+    ]
+    return {"enabled": TEMP_AGENT_WRITE_API_ENABLED, "logs": logs}
+
+
+@app.get("/api/agent/logs/{log_id}")
+def agent_api_log(log_id: int) -> dict[str, Any]:
+    agent_api_user()
+    return {"enabled": TEMP_AGENT_WRITE_API_ENABLED, "log": log_to_api(log_with_names(log_id))}
+
+
+@app.patch("/api/agent/logs/{log_id}")
+async def agent_api_update_log(request: Request, log_id: int) -> JSONResponse:
+    agent_api_user()
+    log = get_log_for_action(log_id)
+    try:
+        payload = await request.json()
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON") from None
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
+    form, owner_id = api_form_from_log_payload(log, payload)
+    errors = validate_log_form(log["log_type"], form)
+    if errors:
+        return JSONResponse({"status": "error", "errors": errors}, status_code=400)
+    fields = build_log_payload(log["log_type"], form)
+    with get_db() as conn:
+        conn.execute(
+            """
+            UPDATE logs
+            SET title = ?, owner_id = ?, fields_json = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (title_from(log["log_type"], fields), owner_id, json.dumps(fields, ensure_ascii=False), now_text(), log_id),
+        )
+    return JSONResponse({"status": "ok", "log": log_to_api(log_with_names(log_id))})
 
 
 @app.get("/logs/new", response_class=HTMLResponse)
@@ -1309,7 +1797,7 @@ async def create_log(request: Request, log_type: str = "uav") -> Any:
                     "log_type": log_type,
                     "log_config": LOG_TYPES[log_type],
                     "fields": fields_for(log_type),
-                    "values": form,
+                    "values": sanitize_form_display_values(form),
                     "errors": errors,
                     "owner_id": owner_id,
                 },
@@ -1354,6 +1842,7 @@ def delete_log(request: Request, log_id: int) -> RedirectResponse:
             (log_id,),
         )
         conn.execute("DELETE FROM comments WHERE log_id = ?", (log_id,))
+        conn.execute("UPDATE data_files SET log_id = NULL WHERE log_id = ?", (log_id,))
         conn.execute("DELETE FROM logs WHERE id = ?", (log_id,))
     for attachment in attachments:
         path = COMMENT_ATTACHMENTS_DIR / attachment["stored_name"]
@@ -1480,6 +1969,8 @@ def show_log(request: Request, log_id: int) -> HTMLResponse:
                 "data_files": data_files,
                 "linkable_data_files": linkable_data_files_for_log(user, log_id),
                 "can_upload_file": can_upload_data_file(user),
+                "file_error": request.query_params.get("file_error", ""),
+                "max_file_size_mb": MAX_DATA_FILE_SIZE // (1024 * 1024),
             },
         ),
     )
@@ -1539,7 +2030,7 @@ async def update_log(request: Request, log_id: int) -> Any:
                     "log_type": log["log_type"],
                     "log_config": LOG_TYPES[log["log_type"]],
                     "fields": fields_for(log["log_type"]),
-                    "values": form,
+                    "values": sanitize_form_display_values(form),
                     "errors": errors,
                     "owner_id": owner_id,
                 },

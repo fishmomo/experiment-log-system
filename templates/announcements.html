@@ -1,0 +1,114 @@
+{% extends "base.html" %}
+
+{% block title %}公告栏 - 试验日志记录系统{% endblock %}
+
+{% block content %}
+<section class="page-head">
+  <div>
+    <span class="eyebrow">协作通知</span>
+    <h1>公告栏</h1>
+    <p>集中查看系统公告和评论中 @ 我的协作记录。</p>
+  </div>
+</section>
+
+<section class="notice-stack">
+  <section class="panel notice-panel">
+    <div class="section-head">
+      <div>
+        <span class="eyebrow">系统公告</span>
+        <h2>公告</h2>
+        <p>管理员发布的系统说明和阶段提醒。</p>
+      </div>
+    </div>
+
+    {% if can_manage_announcements %}
+      <form class="announcement-form" method="post" action="/announcements?{{ query_user }}">
+        <label>
+          公告标题
+          <input name="title" required placeholder="输入公告标题">
+        </label>
+        <label>
+          公告内容
+          <textarea name="content" rows="3" required placeholder="输入公告内容"></textarea>
+        </label>
+        <div class="form-actions inline">
+          <button type="submit">发布公告</button>
+        </div>
+      </form>
+    {% endif %}
+
+    {% if announcements %}
+      <div class="announcement-list">
+        {% for item in announcements %}
+          <article class="announcement-card {% if not item.is_active %}is-muted{% endif %}">
+            <header>
+              <div>
+                <h3>{{ item.title }}</h3>
+                <span>{{ item.author_name }} · {{ item.updated_at }}</span>
+              </div>
+              {% if not item.is_active %}
+                <em>已撤回</em>
+              {% endif %}
+            </header>
+            <p>{{ item.content }}</p>
+
+            {% if can_manage_announcements %}
+              <div class="announcement-admin">
+                <form method="post" action="/announcements/{{ item.id }}/edit?{{ query_user }}">
+                  <input name="title" value="{{ item.title }}" required>
+                  <textarea name="content" rows="2" required>{{ item.content }}</textarea>
+                  <button type="submit">保存</button>
+                </form>
+                <form method="post" action="/announcements/{{ item.id }}/toggle?{{ query_user }}">
+                  <button class="comment-action" type="submit">{% if item.is_active %}撤回{% else %}恢复{% endif %}</button>
+                </form>
+              </div>
+            {% endif %}
+          </article>
+        {% endfor %}
+      </div>
+    {% else %}
+      <div class="empty compact-empty">暂无系统公告</div>
+    {% endif %}
+  </section>
+
+  <section class="panel notice-panel">
+    <div class="section-head">
+      <div>
+        <span class="eyebrow">提到我的</span>
+        <h2>@ 协作记录</h2>
+        <p>点击阅读后才会展开内容，并从顶部未读数量中移除。</p>
+      </div>
+      <span class="notice-count" title="未读 @ 协作记录">{{ mention_notice_count | default(announcement_notice_count | default(0), true) }}</span>
+    </div>
+
+    {% if mention_notifications %}
+      <div class="notice-list">
+        {% for item in mention_notifications %}
+          <article class="notice-item {% if not item.is_read %}is-unread{% endif %}">
+            <div>
+              <strong>{{ item.author_name }}</strong>
+              <span>{{ item.created_at }}</span>
+            </div>
+            <div class="notice-meta-row">
+              <span class="mention-chip">{% if item.is_read %}已阅{% else %}未读{% endif %}</span>
+              <strong title="{{ item.log_title }}">{{ item.log_title }}</strong>
+            </div>
+            {% if item.is_read %}
+              <p>{{ item.content }}</p>
+              <a class="table-link" href="/logs/{{ item.log_id }}?{{ query_user }}#comments">查看日志</a>
+            {% else %}
+              <p class="notice-preview">这条协作记录提到了你，点击阅读后查看完整内容。</p>
+              <form method="post" action="/announcements/mentions/{{ item.id }}/read?{{ query_user }}">
+                <button type="submit">阅读</button>
+              </form>
+            {% endif %}
+          </article>
+        {% endfor %}
+      </div>
+    {% else %}
+      <div class="empty compact-empty">暂无 @ 我的协作记录</div>
+    {% endif %}
+  </section>
+</section>
+{% endblock %}

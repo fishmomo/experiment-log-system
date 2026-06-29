@@ -3,13 +3,13 @@
 {% block title %}{{ log.title }} - 试验日志记录系统{% endblock %}
 
 {% block content %}
-<section class="page-head compact">
-  <div>
+<section class="page-head compact log-detail-head">
+  <div class="page-head-main">
     <span class="eyebrow">日志档案</span>
-    <h1>{{ log.title }}</h1>
+    <h1 class="detail-title" title="{{ log.title }}">{{ log.title }}</h1>
     <p>{{ log.type_label }} · 创建人 {{ log.creator_name }} · 负责人 {{ log.owner_name }}</p>
   </div>
-  <div class="actions">
+  <div class="actions detail-actions">
     <a class="button ghost" href="/?{{ query_user }}">返回列表</a>
     <a class="button secondary" href="/logs/{{ log.id }}/export.md">导出 Markdown</a>
     <a class="button secondary" href="/logs/{{ log.id }}/export.docx">导出 Word</a>
@@ -128,8 +128,15 @@
     <a class="button ghost" href="/files?log_id={{ log.id }}&{{ query_user }}">查看文件台账</a>
   </div>
 
+  {% if file_error %}
+    <div class="alert file-alert">
+      <strong>操作失败</strong>
+      <span>{{ file_error }}</span>
+    </div>
+  {% endif %}
+
   {% if can_upload_file %}
-    <form class="file-upload-form compact" method="post" action="/files/upload?{{ query_user }}" enctype="multipart/form-data">
+    <form class="file-upload-form compact" method="post" action="/files/upload?{{ query_user }}" enctype="multipart/form-data" data-max-file-size="{{ max_file_size_mb * 1024 * 1024 }}" data-max-file-size-mb="{{ max_file_size_mb }}">
       <input type="hidden" name="log_id" value="{{ log.id }}">
       <label>
         文件

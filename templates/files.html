@@ -17,10 +17,17 @@
   <div><span>上传权限</span><strong>{% if can_upload_file %}可上传{% else %}只读{% endif %}</strong></div>
 </section>
 
+{% if file_error %}
+  <div class="alert file-alert">
+    <strong>操作失败</strong>
+    <span>{{ file_error }}</span>
+  </div>
+{% endif %}
+
 {% if can_upload_file %}
   <section class="panel upload-panel">
     <h2>上传数据文件</h2>
-    <form class="file-upload-form" method="post" action="/files/upload?{{ query_user }}" enctype="multipart/form-data">
+    <form class="file-upload-form" method="post" action="/files/upload?{{ query_user }}" enctype="multipart/form-data" data-max-file-size="{{ max_file_size_mb * 1024 * 1024 }}" data-max-file-size-mb="{{ max_file_size_mb }}">
       <label>
         关联日志
         <select name="log_id">

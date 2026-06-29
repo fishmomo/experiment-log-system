@@ -50,7 +50,14 @@
 
 <section class="panel">
   {% if logs %}
-    <table class="data-table">
+    <table class="data-table log-table">
+      <colgroup>
+        <col class="log-col-type">
+        <col class="log-col-title">
+        <col class="log-col-owner">
+        <col class="log-col-time">
+        <col class="log-col-action">
+      </colgroup>
       <thead>
         <tr>
           <th>类型</th>
@@ -64,7 +71,7 @@
         {% for log in logs %}
           <tr data-log-row data-title="{{ log.title }}" data-owner="{{ log.owner_name }}" data-type="{{ log.type_label }}">
             <td><span class="type-pill">{{ log.type_label }}</span></td>
-            <td class="title-cell">{{ log.title }}</td>
+            <td class="title-cell"><span class="truncate-title" title="{{ log.title }}">{{ log.title }}</span></td>
             <td>{{ log.owner_name }}</td>
             <td>{{ log.updated_at }}</td>
             <td><a class="table-link" href="/logs/{{ log.id }}?{{ query_user }}">查看</a></td>
