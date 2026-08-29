@@ -36,86 +36,140 @@
 </section>
 
 <section class="panel detail-grid">
-  <section>
-    <h2>简报信息</h2>
-    {% for name, label, kind in log_types[log.log_type].brief %}
-      {% if name not in wide_fields %}
-        <div class="field-view">
-          <span>{{ label }}</span>
-          <p>{{ log.fields.get(name) or "未填写" }}</p>
-        </div>
+  {% if is_custom_log %}
+    {% for control in custom_controls %}
+      {% set field_name = custom_field_name(control) %}
+      {% if control.type == "heading" %}
+        <section class="detail-wide"><h2>{{ control.label }}</h2></section>
+      {% elif control.type == "note" %}
+        <section class="detail-wide"><div class="field-view"><p>{{ control.label }}</p></div></section>
+      {% elif control.type == "divider" %}
+        <section class="detail-wide custom-divider"></section>
+      {% elif control.type == "richtext" %}
+        <section class="detail-wide">
+          <h2>{{ control.label }}</h2>
+          <div class="field-view process-gallery">
+            <div class="rich-view">{% if log.fields.get(field_name) %}{{ log.fields.get(field_name) | safe }}{% else %}未填写{% endif %}</div>
+          </div>
+        </section>
+      {% elif control.type == "table" %}
+        <section class="detail-wide">
+          <h2>{{ control.label }}</h2>
+          {% set rows = custom_table_rows(control, log.fields) %}
+          {% if rows %}
+            <div class="detail-table-scroll">
+              <table class="detail-mini-table">
+                <thead>
+                  <tr>
+                    <th>序号</th>
+                    {% for column in control.columns %}<th>{{ column }}</th>{% endfor %}
+                  </tr>
+                </thead>
+                <tbody>
+                  {% for row in rows %}
+                    <tr>
+                      <td>{{ loop.index }}</td>
+                      {% for column in control.columns %}<td>{{ row.get(column) or "未填写" }}</td>{% endfor %}
+                    </tr>
+                  {% endfor %}
+                </tbody>
+              </table>
+            </div>
+          {% else %}
+            <div class="field-view"><p>未填写</p></div>
+          {% endif %}
+        </section>
+      {% elif is_data_control(control) %}
+        <section {% if control.wide %}class="detail-wide"{% endif %}>
+          <div class="field-view">
+            <span>{{ control.label }}</span>
+            <p>{{ log.fields.get(field_name) or "未填写" }}</p>
+          </div>
+        </section>
       {% endif %}
     {% endfor %}
-  </section>
-  <section>
-    <h2>补充信息</h2>
-    {% for name, label, kind in log_types[log.log_type].optional %}
-      {% if name not in wide_fields %}
-        {% if log.log_type == "sound_wave" and name == "period" %}
-        {% elif log.log_type == "sound_wave" and name == "frequency" %}
+  {% else %}
+    <section>
+      <h2>简报信息</h2>
+      {% for name, label, kind in log_types[log.log_type].brief %}
+        {% if name not in wide_fields %}
           <div class="field-view">
-            <span>频率 / 时段</span>
-            {% set fp_rows = frequency_period_rows(log.fields) %}
-            {% if fp_rows %}
-              <div class="detail-table-scroll">
-                <table class="detail-mini-table">
-                  <thead>
-                    <tr><th>序号</th><th>频率</th><th>时段</th></tr>
-                  </thead>
-                  <tbody>
-                    {% for row in fp_rows %}
-                      <tr>
-                        <td>{{ loop.index }}</td>
-                        <td>{{ row.frequency or "未填写" }}</td>
-                        <td>{{ row.period or "未填写" }}</td>
-                      </tr>
-                    {% endfor %}
-                  </tbody>
-                </table>
-              </div>
+            <span>{{ label }}</span>
+            <p>{{ log.fields.get(name) or "未填写" }}</p>
+          </div>
+        {% endif %}
+      {% endfor %}
+    </section>
+    <section>
+      <h2>补充信息</h2>
+      {% for name, label, kind in log_types[log.log_type].optional %}
+        {% if name not in wide_fields %}
+          {% if log.log_type == "sound_wave" and name == "period" %}
+          {% elif log.log_type == "sound_wave" and name == "frequency" %}
+            <div class="field-view">
+              <span>频率 / 时段</span>
+              {% set fp_rows = frequency_period_rows(log.fields) %}
+              {% if fp_rows %}
+                <div class="detail-table-scroll">
+                  <table class="detail-mini-table">
+                    <thead>
+                      <tr><th>序号</th><th>频率</th><th>时段</th></tr>
+                    </thead>
+                    <tbody>
+                      {% for row in fp_rows %}
+                        <tr>
+                          <td>{{ loop.index }}</td>
+                          <td>{{ row.frequency or "未填写" }}</td>
+                          <td>{{ row.period or "未填写" }}</td>
+                        </tr>
+                      {% endfor %}
+                    </tbody>
+                  </table>
+                </div>
+              {% else %}
+                <p>未填写</p>
+              {% endif %}
+            </div>
+          {% else %}
+          <div class="field-view">
+            <span>{{ label }}</span>
+            <p>{{ log.fields.get(name) or "未填写" }}</p>
+          </div>
+          {% endif %}
+        {% endif %}
+      {% endfor %}
+    </section>
+
+    {% for name, label, kind in log_types[log.log_type].brief %}
+      {% if name in wide_fields %}
+        <section class="detail-wide">
+          <h2>{{ label }}</h2>
+          <div class="field-view {% if name == 'process_record' %}process-gallery{% endif %}">
+            {% if name == "process_record" %}
+              <div class="rich-view">{% if log.fields.get(name) %}{{ log.fields.get(name) | safe }}{% else %}未填写{% endif %}</div>
             {% else %}
-              <p>未填写</p>
+              <p>{{ log.fields.get(name) or "未填写" }}</p>
             {% endif %}
           </div>
-        {% else %}
-        <div class="field-view">
-          <span>{{ label }}</span>
-          <p>{{ log.fields.get(name) or "未填写" }}</p>
-        </div>
-        {% endif %}
+        </section>
       {% endif %}
     {% endfor %}
-  </section>
 
-  {% for name, label, kind in log_types[log.log_type].brief %}
-    {% if name in wide_fields %}
-      <section class="detail-wide">
-        <h2>{{ label }}</h2>
-        <div class="field-view {% if name == 'process_record' %}process-gallery{% endif %}">
-          {% if name == "process_record" %}
-            <div class="rich-view">{% if log.fields.get(name) %}{{ log.fields.get(name) | safe }}{% else %}未填写{% endif %}</div>
-          {% else %}
-            <p>{{ log.fields.get(name) or "未填写" }}</p>
-          {% endif %}
-        </div>
-      </section>
-    {% endif %}
-  {% endfor %}
-
-  {% for name, label, kind in log_types[log.log_type].optional %}
-    {% if name in wide_fields %}
-      <section class="detail-wide">
-        <h2>{{ label }}</h2>
-        <div class="field-view {% if name == 'process_record' %}process-gallery{% endif %}">
-          {% if name == "process_record" %}
-            <div class="rich-view">{% if log.fields.get(name) %}{{ log.fields.get(name) | safe }}{% else %}未填写{% endif %}</div>
-          {% else %}
-            <p>{{ log.fields.get(name) or "未填写" }}</p>
-          {% endif %}
-        </div>
-      </section>
-    {% endif %}
-  {% endfor %}
+    {% for name, label, kind in log_types[log.log_type].optional %}
+      {% if name in wide_fields %}
+        <section class="detail-wide">
+          <h2>{{ label }}</h2>
+          <div class="field-view {% if name == 'process_record' %}process-gallery{% endif %}">
+            {% if name == "process_record" %}
+              <div class="rich-view">{% if log.fields.get(name) %}{{ log.fields.get(name) | safe }}{% else %}未填写{% endif %}</div>
+            {% else %}
+              <p>{{ log.fields.get(name) or "未填写" }}</p>
+            {% endif %}
+          </div>
+        </section>
+      {% endif %}
+    {% endfor %}
+  {% endif %}
 </section>
 
 <section class="panel data-files-panel" id="data-files">

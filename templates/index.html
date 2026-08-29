@@ -13,6 +13,11 @@
     <div class="actions">
       <a class="button" href="/logs/new?log_type=uav&{{ query_user }}">新建无人机飞行日志</a>
       <a class="button secondary" href="/logs/new?log_type=sound_wave&{{ query_user }}">新建声波作业日志</a>
+      {% if custom_templates %}
+        <a class="button ghost" href="/templates?{{ query_user }}">使用自定义模板</a>
+      {% else %}
+        <a class="button ghost" href="/templates/new?{{ query_user }}">新建自定义模板</a>
+      {% endif %}
     </div>
   {% endif %}
 </section>
@@ -43,6 +48,9 @@
       <option value="">全部类型</option>
       <option value="无人机飞行日志">无人机飞行日志</option>
       <option value="声波作业日志">声波作业日志</option>
+      {% for item in custom_templates %}
+        <option value="{{ item.name }}">{{ item.name }}</option>
+      {% endfor %}
     </select>
   </label>
   <div class="toolbar-note">当前筛选 <strong data-visible-count>{{ logs | length }}</strong> 条</div>

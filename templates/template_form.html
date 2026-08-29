@@ -1,0 +1,270 @@
+{% extends "base.html" %}
+
+{% block title %}{% if mode == "new" %}新建{% else %}编辑{% endif %}日志模板 - 试验日志记录系统{% endblock %}
+
+{% block content %}
+<section class="page-head compact">
+  <div>
+    <span class="eyebrow">模板设计器</span>
+    <h1>{% if mode == "new" %}新建{% else %}编辑{% endif %}日志模板</h1>
+    <p>从控件库添加标题、文本框、富文本框、下拉框和表格，保存后所有用户都可使用。</p>
+  </div>
+  <a class="button ghost" href="/templates?{{ query_user }}">返回模板</a>
+</section>
+
+{% if errors %}
+  <section class="alert">
+    <strong>需要处理的问题</strong>
+    {% for error in errors %}
+      <div>{{ error }}</div>
+    {% endfor %}
+  </section>
+{% endif %}
+
+<form class="panel template-builder" method="post" data-template-builder>
+  <section class="template-designer-shell">
+    <div class="template-designer-main">
+      <section class="template-meta">
+        <label>
+          模板名称
+          <input name="template_name" value="{{ schema.name }}" data-template-name required>
+        </label>
+        <label>
+          模板说明
+          <input name="description" value="{{ template.description if template else '' }}" placeholder="例如：外场观测日志、设备巡检日志">
+        </label>
+      </section>
+
+      <section class="control-palette" aria-label="控件库">
+        <div>
+          <span>控件库</span>
+          <small>点击添加到表单底部</small>
+        </div>
+        <div class="control-palette-grid">
+          {% for type_id, type_label in template_control_types.items() %}
+            <button type="button" data-add-control="{{ type_id }}">{{ type_label }}</button>
+          {% endfor %}
+        </div>
+      </section>
+
+      <section class="template-control-list" data-control-list></section>
+    </div>
+
+    <aside class="template-preview-panel" aria-label="模板预览">
+      <div class="preview-sticky">
+        <div class="preview-head">
+          <div>
+            <span class="eyebrow">实时预览</span>
+            <h2 data-preview-title>{{ schema.name or "未命名模板" }}</h2>
+          </div>
+          <span class="type-pill">预览</span>
+        </div>
+        <p class="preview-note">此处展示最终填写表单的大致位置和形状，不保存预览中的输入。</p>
+        <div class="template-preview-canvas" data-preview-canvas></div>
+      </div>
+    </aside>
+  </section>
+
+  <input type="hidden" name="schema_json" data-schema-json>
+
+  <div class="form-actions full">
+    <button type="submit">保存模板</button>
+  </div>
+</form>
+
+<script type="application/json" id="template-schema-data">{{ schema | tojson }}</script>
+<script>
+(() => {
+  const form = document.querySelector('[data-template-builder]');
+  if (!form) return;
+  const schemaData = JSON.parse(document.getElementById('template-schema-data').textContent || '{"controls":[]}');
+  const nameInput = form.querySelector('[data-template-name]');
+  const schemaInput = form.querySelector('[data-schema-json]');
+  const list = form.querySelector('[data-control-list]');
+  const previewTitle = form.querySelector('[data-preview-title]');
+  const previewCanvas = form.querySelector('[data-preview-canvas]');
+  const typeLabels = {{ template_control_types | tojson }};
+  let controls = Array.isArray(schemaData.controls) ? schemaData.controls : [];
+
+  function freshId(type) {
+    return `${type}_${Date.now().toString(36)}_${Math.floor(Math.random() * 1000)}`;
+  }
+
+  function defaultControl(type) {
+    const control = {
+      id: freshId(type),
+      type,
+      label: typeLabels[type] || '控件',
+      required: false,
+      wide: ['textarea', 'richtext', 'table', 'heading', 'note', 'divider'].includes(type),
+      placeholder: '',
+      default: '',
+    };
+    if (['select', 'radio'].includes(type)) control.options = ['选项1', '选项2'];
+    if (type === 'table') control.columns = ['列1', '列2'];
+    return control;
+  }
+
+  function updateControl(index, patch) {
+    controls[index] = {...controls[index], ...patch};
+    sync();
+    renderPreview();
+  }
+
+  function moveControl(index, offset) {
+    const target = index + offset;
+    if (target < 0 || target >= controls.length) return;
+    const [item] = controls.splice(index, 1);
+    controls.splice(target, 0, item);
+    render();
+  }
+
+  function removeControl(index) {
+    controls.splice(index, 1);
+    render();
+  }
+
+  function sync() {
+    schemaInput.value = JSON.stringify({
+      name: nameInput.value.trim(),
+      controls,
+    });
+    if (previewTitle) previewTitle.textContent = nameInput.value.trim() || '未命名模板';
+  }
+
+  function render() {
+    list.innerHTML = '';
+    controls.forEach((control, index) => {
+      const card = document.createElement('article');
+      card.className = 'control-card';
+      card.innerHTML = `
+        <header>
+          <div class="control-title">
+            <span>${typeLabels[control.type] || control.type}</span>
+            <strong>${index + 1}. ${escapeHtml(control.label || typeLabels[control.type] || '控件')}</strong>
+          </div>
+          <div class="control-card-actions">
+            <button type="button" data-up>上移</button>
+            <button type="button" data-down>下移</button>
+            <button type="button" data-remove>删除</button>
+          </div>
+        </header>
+        <p class="control-summary">${summaryText(control)}</p>
+        <div class="control-grid">
+          <label>控件名称<input data-label value="${escapeHtml(control.label || '')}"></label>
+          <label>字段ID<input data-id value="${escapeHtml(control.id || '')}"></label>
+          <label>提示文字<input data-placeholder value="${escapeHtml(control.placeholder || '')}"></label>
+          <label>默认值<input data-default value="${escapeHtml(control.default || '')}"></label>
+        </div>
+        <div class="control-options">
+          <label><input type="checkbox" data-required ${control.required ? 'checked' : ''}> 必填</label>
+          <label><input type="checkbox" data-wide ${control.wide ? 'checked' : ''}> 整行显示</label>
+        </div>
+      `;
+      if (['select', 'radio'].includes(control.type)) {
+        card.insertAdjacentHTML('beforeend', `<label class="full-control">选项（每行一个）<textarea data-options rows="3">${escapeHtml((control.options || []).join('\n'))}</textarea></label>`);
+      }
+      if (control.type === 'table') {
+        card.insertAdjacentHTML('beforeend', `<label class="full-control">表格列名（每行一个）<textarea data-columns rows="3">${escapeHtml((control.columns || []).join('\n'))}</textarea></label>`);
+      }
+      card.querySelector('[data-up]').addEventListener('click', () => moveControl(index, -1));
+      card.querySelector('[data-down]').addEventListener('click', () => moveControl(index, 1));
+      card.querySelector('[data-remove]').addEventListener('click', () => removeControl(index));
+      card.querySelector('[data-label]').addEventListener('input', (event) => updateControl(index, {label: event.target.value}));
+      card.querySelector('[data-id]').addEventListener('input', (event) => updateControl(index, {id: event.target.value}));
+      card.querySelector('[data-placeholder]').addEventListener('input', (event) => updateControl(index, {placeholder: event.target.value}));
+      card.querySelector('[data-default]').addEventListener('input', (event) => updateControl(index, {default: event.target.value}));
+      card.querySelector('[data-required]').addEventListener('change', (event) => updateControl(index, {required: event.target.checked}));
+      card.querySelector('[data-wide]').addEventListener('change', (event) => updateControl(index, {wide: event.target.checked}));
+      card.querySelector('[data-options]')?.addEventListener('input', (event) => updateControl(index, {options: event.target.value.split(/\r?\n/).filter(Boolean)}));
+      card.querySelector('[data-columns]')?.addEventListener('input', (event) => updateControl(index, {columns: event.target.value.split(/\r?\n/).filter(Boolean)}));
+      list.append(card);
+    });
+    if (!controls.length) {
+      list.innerHTML = '<div class="empty compact-empty">从上方控件库添加第一个控件。</div>';
+    }
+    sync();
+    renderPreview();
+  }
+
+  function summaryText(control) {
+    const bits = [];
+    if (control.required) bits.push('必填');
+    if (control.wide) bits.push('整行');
+    if (['select', 'radio'].includes(control.type)) bits.push(`${(control.options || []).length || 0} 个选项`);
+    if (control.type === 'table') bits.push(`${(control.columns || []).length || 0} 列`);
+    return bits.length ? bits.join(' / ') : '普通控件';
+  }
+
+  function renderPreview() {
+    if (!previewCanvas) return;
+    previewCanvas.innerHTML = '';
+    if (!controls.length) {
+      previewCanvas.innerHTML = '<div class="preview-empty">添加控件后，这里会显示表单预览。</div>';
+      return;
+    }
+    const grid = document.createElement('div');
+    grid.className = 'preview-form-grid';
+    controls.forEach((control) => {
+      const item = document.createElement('section');
+      item.className = `preview-field preview-${control.type}`;
+      if (control.wide || ['heading', 'note', 'divider', 'richtext', 'table'].includes(control.type)) {
+        item.classList.add('is-wide');
+      }
+      item.innerHTML = previewMarkup(control);
+      grid.append(item);
+    });
+    previewCanvas.append(grid);
+  }
+
+  function previewMarkup(control) {
+    const label = escapeHtml(control.label || typeLabels[control.type] || '控件');
+    const required = control.required ? '<span class="required-mark">必填</span>' : '';
+    const placeholder = escapeHtml(control.placeholder || control.default || '');
+    if (control.type === 'heading') return `<h3>${label}</h3>`;
+    if (control.type === 'note') return `<p class="preview-note-text">${label}</p>`;
+    if (control.type === 'divider') return '<div class="preview-divider-line"></div>';
+    if (control.type === 'textarea') return `<label>${label}${required}<textarea rows="4" placeholder="${placeholder}"></textarea></label>`;
+    if (control.type === 'richtext') {
+      return `<div class="field-label">${label}${required}</div>
+        <div class="preview-toolbar"><span>加粗</span><span>列表</span><span>图注</span><span>多图网格</span></div>
+        <div class="preview-richbox">${placeholder || '富文本内容、图片和图注区域'}</div>`;
+    }
+    if (control.type === 'select') {
+      const options = (control.options || ['选项1']).map((item) => `<option>${escapeHtml(item)}</option>`).join('');
+      return `<label>${label}${required}<select><option>请选择</option>${options}</select></label>`;
+    }
+    if (control.type === 'radio') {
+      const options = (control.options || ['选项1', '选项2']).map((item) => `<span><i></i>${escapeHtml(item)}</span>`).join('');
+      return `<div class="field-label">${label}${required}</div><div class="preview-radio">${options}</div>`;
+    }
+    if (control.type === 'date' || control.type === 'time') {
+      return `<label>${label}${required}<input type="${control.type}" placeholder="${placeholder}"></label>`;
+    }
+    if (control.type === 'table') {
+      const columns = control.columns || ['列1', '列2'];
+      return `<div class="field-label">${label}${required}</div>
+        <table class="preview-table"><thead><tr><th>序号</th>${columns.map((column) => `<th>${escapeHtml(column)}</th>`).join('')}<th>操作</th></tr></thead>
+        <tbody><tr><td>1</td>${columns.map(() => '<td><span></span></td>').join('')}<td>删除</td></tr></tbody></table>
+        <button type="button" class="preview-add">新增行</button>`;
+    }
+    return `<label>${label}${required}<input type="text" placeholder="${placeholder}"></label>`;
+  }
+
+  function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, (char) => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[char]));
+  }
+
+  form.querySelectorAll('[data-add-control]').forEach((button) => {
+    button.addEventListener('click', () => {
+      controls.push(defaultControl(button.dataset.addControl));
+      render();
+    });
+  });
+  nameInput.addEventListener('input', sync);
+  nameInput.addEventListener('input', renderPreview);
+  form.addEventListener('submit', sync);
+  render();
+})();
+</script>
+{% endblock %}

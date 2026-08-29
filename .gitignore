@@ -6,3 +6,5 @@ data/process_images/
 data/data_files/
 server.*.log
 tmp/
+.codex/
+plane_record_history/

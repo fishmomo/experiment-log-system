@@ -102,6 +102,21 @@ LOG_TYPES = {
 WIDE_FIELDS = {"initial_result", "process_record", "review"}
 OPERATION_DEPENDENT_FIELDS = {"operation_method", "operation_start_time", "operation_end_time"}
 OPERATION_METHOD_OPTIONS = ["暖云焰条（长）", "暖云焰条（短）", "冷云焰条（长）", "冷云焰条（短）", "声波发生器", "吸湿剂粉剂", "其他"]
+CUSTOM_LOG_TYPE = "custom"
+TEMPLATE_CONTROL_TYPES = {
+    "heading": "标题",
+    "text": "单行文本框",
+    "textarea": "多行文本框",
+    "richtext": "富文本框",
+    "select": "下拉框",
+    "radio": "单选框",
+    "date": "日期",
+    "time": "时间",
+    "table": "表格",
+    "note": "说明文字",
+    "divider": "分隔线",
+}
+DATA_CONTROL_TYPES = {"text", "textarea", "richtext", "select", "radio", "date", "time", "table"}
 
 
 def now_text() -> str:
@@ -216,6 +231,20 @@ def init_db() -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS log_templates (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                schema_json TEXT NOT NULL,
+                creator_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(creator_id) REFERENCES users(id)
+            )
+            """
+        )
         for user in USERS:
             conn.execute(
                 """
@@ -243,7 +272,10 @@ def row_to_log(row: sqlite3.Row | None) -> dict[str, Any] | None:
         return None
     data = dict(row)
     data["fields"] = json.loads(data.pop("fields_json") or "{}")
-    data["type_label"] = LOG_TYPES[data["log_type"]]["label"]
+    if data["log_type"] == CUSTOM_LOG_TYPE:
+        data["type_label"] = custom_template_name_from_fields(data["fields"])
+    else:
+        data["type_label"] = LOG_TYPES[data["log_type"]]["label"]
     return data
 
 
@@ -296,6 +328,12 @@ def context(request: Request, extra: dict[str, Any] | None = None) -> dict[str, 
         "operation_dependent_fields": OPERATION_DEPENDENT_FIELDS,
         "operation_method_options": OPERATION_METHOD_OPTIONS,
         "frequency_period_rows": frequency_period_rows,
+        "template_control_types": TEMPLATE_CONTROL_TYPES,
+        "custom_templates": template_rows_all(),
+        "custom_field_name": custom_field_name,
+        "custom_display_value": custom_display_value,
+        "custom_table_rows": custom_table_rows,
+        "is_data_control": is_data_control,
         "query_user": f"user_id={user['id']}",
         "current_path": request.url.path,
         "asset_version": int(stylesheet_path.stat().st_mtime),
@@ -328,6 +366,10 @@ def can_edit_comment(user: dict[str, Any], comment: dict[str, Any]) -> bool:
 
 
 def can_upload_data_file(user: dict[str, Any]) -> bool:
+    return user["role"] != "agent"
+
+
+def can_manage_templates(user: dict[str, Any]) -> bool:
     return user["role"] != "agent"
 
 
@@ -448,6 +490,161 @@ def parse_optional_log_id(raw: Any) -> int | None:
         return int(text)
     except ValueError:
         raise HTTPException(status_code=400, detail="日志 ID 无效") from None
+
+
+def option_lines(value: Any) -> list[str]:
+    if isinstance(value, list):
+        raw_items = value
+    else:
+        raw_items = str(value or "").replace("；", "\n").replace(";", "\n").splitlines()
+    items = []
+    for item in raw_items:
+        text = str(item or "").strip()
+        if text and text not in items:
+            items.append(text)
+    return items
+
+
+def normalize_control(raw: dict[str, Any], index: int) -> dict[str, Any] | None:
+    control_type = str(raw.get("type") or "").strip()
+    if control_type not in TEMPLATE_CONTROL_TYPES:
+        return None
+    label = str(raw.get("label") or "").strip()
+    if not label and control_type not in {"divider"}:
+        label = TEMPLATE_CONTROL_TYPES[control_type]
+    control_id = re.sub(r"[^a-zA-Z0-9_]+", "_", str(raw.get("id") or "")).strip("_")
+    if not control_id:
+        control_id = f"field_{index + 1}"
+    control = {
+        "id": control_id[:48],
+        "type": control_type,
+        "label": label[:80],
+        "required": bool(raw.get("required")),
+        "wide": bool(raw.get("wide")) or control_type in {"textarea", "richtext", "table", "heading", "note", "divider"},
+        "placeholder": str(raw.get("placeholder") or "").strip()[:160],
+        "default": str(raw.get("default") or "").strip()[:500],
+    }
+    if control_type in {"select", "radio"}:
+        control["options"] = option_lines(raw.get("options"))[:40]
+        if not control["options"]:
+            control["options"] = ["选项1", "选项2"]
+    if control_type == "table":
+        control["columns"] = option_lines(raw.get("columns"))[:12]
+        if not control["columns"]:
+            control["columns"] = ["列1", "列2"]
+    return control
+
+
+def normalize_template_schema(raw_schema: Any) -> dict[str, Any]:
+    if isinstance(raw_schema, str):
+        try:
+            raw_schema = json.loads(raw_schema or "{}")
+        except json.JSONDecodeError:
+            raise HTTPException(status_code=400, detail="模板配置不是有效 JSON") from None
+    if not isinstance(raw_schema, dict):
+        raise HTTPException(status_code=400, detail="模板配置必须是对象")
+    name = str(raw_schema.get("name") or "").strip()
+    controls_raw = raw_schema.get("controls") or []
+    if not name:
+        raise HTTPException(status_code=400, detail="模板名称不能为空")
+    if not isinstance(controls_raw, list):
+        raise HTTPException(status_code=400, detail="控件列表必须是数组")
+    controls = []
+    used_ids: set[str] = set()
+    for index, raw_control in enumerate(controls_raw):
+        if not isinstance(raw_control, dict):
+            continue
+        control = normalize_control(raw_control, index)
+        if not control:
+            continue
+        base_id = control["id"]
+        suffix = 2
+        while control["id"] in used_ids:
+            control["id"] = f"{base_id}_{suffix}"[:48]
+            suffix += 1
+        used_ids.add(control["id"])
+        controls.append(control)
+    if not controls:
+        raise HTTPException(status_code=400, detail="至少需要添加一个控件")
+    return {"name": name[:80], "controls": controls}
+
+
+def custom_template_name_from_fields(fields: dict[str, Any]) -> str:
+    schema = fields.get("_template_schema") or {}
+    if isinstance(schema, dict):
+        return str(schema.get("name") or "自定义日志模板")
+    return "自定义日志模板"
+
+
+def custom_controls_from_fields(fields: dict[str, Any]) -> list[dict[str, Any]]:
+    schema = fields.get("_template_schema") or {}
+    if isinstance(schema, dict):
+        controls = schema.get("controls") or []
+        if isinstance(controls, list):
+            return [control for control in controls if isinstance(control, dict)]
+    return []
+
+
+def template_rows_all() -> list[dict[str, Any]]:
+    with get_db() as conn:
+        try:
+            rows = conn.execute(
+                """
+                SELECT log_templates.*, users.name AS creator_name
+                FROM log_templates
+                JOIN users ON users.id = log_templates.creator_id
+                ORDER BY log_templates.updated_at DESC, log_templates.id DESC
+                """
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+    return [dict(row) | {"schema": json.loads(row["schema_json"])} for row in rows]
+
+
+def get_template(template_id: int) -> dict[str, Any]:
+    with get_db() as conn:
+        row = conn.execute(
+            """
+            SELECT log_templates.*, users.name AS creator_name
+            FROM log_templates
+            JOIN users ON users.id = log_templates.creator_id
+            WHERE log_templates.id = ?
+            """,
+            (template_id,),
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    return dict(row) | {"schema": json.loads(row["schema_json"])}
+
+
+def custom_field_name(control: dict[str, Any]) -> str:
+    return f"custom_{control['id']}"
+
+
+def is_data_control(control: dict[str, Any]) -> bool:
+    return control.get("type") in DATA_CONTROL_TYPES
+
+
+def custom_display_value(control: dict[str, Any], fields: dict[str, Any]) -> str:
+    value = fields.get(custom_field_name(control))
+    if control.get("type") == "richtext":
+        return html_to_text(str(value or ""))
+    if control.get("type") == "table":
+        rows = value if isinstance(value, list) else []
+        if not rows:
+            return "未填写"
+        lines = []
+        columns = control.get("columns") or []
+        for index, row in enumerate(rows, 1):
+            parts = [f"{column}：{row.get(column) or '未填写'}" for column in columns]
+            lines.append(f"{index}. " + "；".join(parts))
+        return "\n".join(lines)
+    return str(value or "未填写")
+
+
+def custom_table_rows(control: dict[str, Any], fields: dict[str, Any]) -> list[dict[str, str]]:
+    value = fields.get(custom_field_name(control))
+    return value if isinstance(value, list) else []
 
 
 def data_files_for(filters: dict[str, str] | None = None, log_id: int | None = None) -> list[dict[str, Any]]:
@@ -643,6 +840,40 @@ def validate_log_form(log_type: str, form: dict[str, str]) -> list[str]:
     return errors
 
 
+def validate_custom_log_form(schema: dict[str, Any], form: dict[str, str]) -> list[str]:
+    errors: list[str] = []
+    for control in schema["controls"]:
+        if not is_data_control(control) or not control.get("required"):
+            continue
+        name = custom_field_name(control)
+        if control["type"] == "table":
+            rows = custom_table_rows_from_raw(form.get(name, "[]"), control.get("columns") or [])
+            if not rows:
+                errors.append(f"{control['label']}为必填项")
+        elif not form.get(name, "").strip():
+            errors.append(f"{control['label']}为必填项")
+    if not form.get("owner_id", "").strip():
+        errors.append("负责人为必填项")
+    return errors
+
+
+def custom_table_rows_from_raw(raw: str, columns: list[str]) -> list[dict[str, str]]:
+    try:
+        rows = json.loads(raw or "[]")
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(rows, list):
+        return []
+    output = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        item = {column: str(row.get(column) or "").strip() for column in columns}
+        if any(item.values()):
+            output.append(item)
+    return output
+
+
 def build_log_payload(log_type: str, form: dict[str, str]) -> dict[str, str]:
     payload = {field_name: form.get(field_name, "").strip() for field_name, _, _ in fields_for(log_type)}
     if "process_record" in payload:
@@ -653,6 +884,35 @@ def build_log_payload(log_type: str, form: dict[str, str]) -> dict[str, str]:
         payload["frequency"] = "；".join(row["frequency"] for row in rows if row["frequency"])
         payload["period"] = "；".join(row["period"] for row in rows if row["period"])
     return payload
+
+
+def build_custom_log_payload(schema: dict[str, Any], form: dict[str, str]) -> dict[str, Any]:
+    payload: dict[str, Any] = {"_template_schema": schema}
+    for control in schema["controls"]:
+        if not is_data_control(control):
+            continue
+        name = custom_field_name(control)
+        if control["type"] == "richtext":
+            payload[name] = sanitize_process_record_html(form.get(name, ""))
+        elif control["type"] == "table":
+            payload[name] = custom_table_rows_from_raw(form.get(name, "[]"), control.get("columns") or [])
+        else:
+            payload[name] = form.get(name, "").strip()
+    return payload
+
+
+def title_from_custom(schema: dict[str, Any], fields: dict[str, Any]) -> str:
+    date_text = "未填日期"
+    summary = ""
+    for control in schema["controls"]:
+        if not is_data_control(control):
+            continue
+        value = fields.get(custom_field_name(control))
+        if control["type"] == "date" and value:
+            date_text = str(value)
+        if not summary and control["type"] in {"text", "textarea", "select", "radio"} and value:
+            summary = str(value).strip()
+    return f"{date_text} - {summary or schema['name']}"
 
 
 def api_form_from_log_payload(log: dict[str, Any], payload: dict[str, Any]) -> tuple[dict[str, str], int]:
@@ -767,9 +1027,16 @@ class ProcessRecordImageParser(HTMLParser):
 
 
 def process_record_image_items(fields: dict[str, Any]) -> list[dict[str, Any]]:
-    parser = ProcessRecordImageParser()
-    parser.feed(fields.get("process_record") or "")
-    return parser.items
+    items: list[dict[str, Any]] = []
+    html_values = [fields.get("process_record") or ""]
+    for control in custom_controls_from_fields(fields):
+        if control.get("type") == "richtext":
+            html_values.append(str(fields.get(custom_field_name(control)) or ""))
+    for html in html_values:
+        parser = ProcessRecordImageParser()
+        parser.feed(html)
+        items.extend(parser.items)
+    return items
 
 
 def process_record_images_from_fields(fields: dict[str, Any]) -> list[str]:
@@ -968,6 +1235,10 @@ def field_text(fields: dict[str, Any], name: str) -> str:
 
 
 def title_from(log_type: str, fields: dict[str, str]) -> str:
+    if log_type == CUSTOM_LOG_TYPE:
+        schema = fields.get("_template_schema")
+        if isinstance(schema, dict):
+            return title_from_custom(schema, fields)
     purpose = fields.get("purpose", "").strip()
     date_text = fields.get("flight_date") or fields.get("date") or "未填日期"
     label = LOG_TYPES[log_type]["label"]
@@ -1152,6 +1423,13 @@ def export_sections(log: dict[str, Any]) -> list[tuple[str, list[tuple[str, str]
             ],
         )
     ]
+    if log["log_type"] == CUSTOM_LOG_TYPE:
+        rows = []
+        for control in custom_controls_from_fields(log["fields"]):
+            if is_data_control(control):
+                rows.append((control["label"], custom_display_value(control, log["fields"])))
+        sections.append(("模板内容", rows))
+        return sections
     config = LOG_TYPES[log["log_type"]]
     for title, fields in [("简报信息", config["brief"]), ("补充信息", config["optional"])]:
         rows = []
@@ -1169,6 +1447,25 @@ def export_sections(log: dict[str, Any]) -> list[tuple[str, list[tuple[str, str]
 
 def template_rows(log: dict[str, Any]) -> list[tuple[str, str]]:
     fields = log["fields"]
+    if log["log_type"] == CUSTOM_LOG_TYPE:
+        rows = []
+        current_title = "自定义内容"
+        buffer = []
+        for control in custom_controls_from_fields(fields):
+            if control.get("type") == "heading":
+                if buffer:
+                    rows.append((current_title, "\n".join(buffer)))
+                    buffer = []
+                current_title = control.get("label") or "自定义内容"
+            elif control.get("type") == "divider":
+                continue
+            elif control.get("type") == "note":
+                buffer.append(control.get("label") or "")
+            elif is_data_control(control):
+                buffer.append(f"{control['label']}：{custom_display_value(control, fields)}")
+        if buffer:
+            rows.append((current_title, "\n".join(buffer)))
+        return rows or [("自定义内容", "未填写")]
     if log["log_type"] == "uav":
         before = (
             f"试验目的：{fields.get('purpose') or '未填写'}\n"
@@ -1374,8 +1671,9 @@ def docx_export(log: dict[str, Any]) -> bytes:
             rows.append(f"<w:tr>{docx_cell(f'@1m声压级：{sound_pressure}', grid_span=3)}</w:tr>")
             continue
         content = f"{title}：\n{text}"
-        if title.startswith("3、") and image_xml:
+        if (title.startswith("3、") or log["log_type"] == CUSTOM_LOG_TYPE) and image_xml:
             cell = docx_cell(content, grid_span=3)[:-7] + image_xml + "</w:tc>"
+            image_xml = ""
         else:
             cell = docx_cell(content, grid_span=3)
         rows.append(f"<w:tr>{cell}</w:tr>")
@@ -1469,6 +1767,113 @@ def announcements_page(request: Request) -> HTMLResponse:
             },
         ),
     )
+
+
+@app.get("/templates", response_class=HTMLResponse)
+def templates_page(request: Request) -> HTMLResponse:
+    return templates.TemplateResponse(
+        request,
+        "templates.html",
+        context(request, {"can_manage_templates": can_manage_templates(current_user(request))}),
+    )
+
+
+@app.get("/templates/new", response_class=HTMLResponse)
+def new_template_page(request: Request) -> HTMLResponse:
+    user = current_user(request)
+    if not can_manage_templates(user):
+        raise HTTPException(status_code=403, detail="Agent 只读，不能管理模板")
+    return templates.TemplateResponse(
+        request,
+        "template_form.html",
+        context(
+            request,
+            {
+                "mode": "new",
+                "template": None,
+                "schema": {"name": "", "controls": []},
+                "errors": [],
+                "can_manage_templates": True,
+            },
+        ),
+    )
+
+
+@app.post("/templates/new", response_class=HTMLResponse)
+async def create_template(request: Request) -> Any:
+    user = current_user(request)
+    if not can_manage_templates(user):
+        raise HTTPException(status_code=403, detail="Agent 只读，不能管理模板")
+    form = parse_form_body(await request.body())
+    try:
+        schema = normalize_template_schema(form.get("schema_json", "{}"))
+    except HTTPException as exc:
+        return templates.TemplateResponse(
+            request,
+            "template_form.html",
+            context(request, {"mode": "new", "template": None, "schema": {"name": form.get("template_name", ""), "controls": []}, "errors": [exc.detail], "can_manage_templates": True}),
+            status_code=400,
+        )
+    timestamp = now_text()
+    description = str(form.get("description") or "").strip()
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO log_templates (name, description, schema_json, creator_id, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (schema["name"], description, json.dumps(schema, ensure_ascii=False), user["id"], timestamp, timestamp),
+        )
+    return RedirectResponse(f"/templates?user_id={user['id']}", status_code=303)
+
+
+@app.get("/templates/{template_id}/edit", response_class=HTMLResponse)
+def edit_template_page(request: Request, template_id: int) -> HTMLResponse:
+    user = current_user(request)
+    if not can_manage_templates(user):
+        raise HTTPException(status_code=403, detail="Agent 只读，不能管理模板")
+    template = get_template(template_id)
+    return templates.TemplateResponse(
+        request,
+        "template_form.html",
+        context(request, {"mode": "edit", "template": template, "schema": template["schema"], "errors": [], "can_manage_templates": True}),
+    )
+
+
+@app.post("/templates/{template_id}/edit", response_class=HTMLResponse)
+async def edit_template(request: Request, template_id: int) -> Any:
+    user = current_user(request)
+    if not can_manage_templates(user):
+        raise HTTPException(status_code=403, detail="Agent 只读，不能管理模板")
+    template = get_template(template_id)
+    form = parse_form_body(await request.body())
+    try:
+        schema = normalize_template_schema(form.get("schema_json", "{}"))
+    except HTTPException as exc:
+        return templates.TemplateResponse(
+            request,
+            "template_form.html",
+            context(request, {"mode": "edit", "template": template, "schema": template["schema"], "errors": [exc.detail], "can_manage_templates": True}),
+            status_code=400,
+        )
+    description = str(form.get("description") or "").strip()
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE log_templates SET name = ?, description = ?, schema_json = ?, updated_at = ? WHERE id = ?",
+            (schema["name"], description, json.dumps(schema, ensure_ascii=False), now_text(), template_id),
+        )
+    return RedirectResponse(f"/templates?user_id={user['id']}", status_code=303)
+
+
+@app.post("/templates/{template_id}/delete")
+def delete_template(request: Request, template_id: int) -> RedirectResponse:
+    user = current_user(request)
+    if not can_manage_templates(user):
+        raise HTTPException(status_code=403, detail="Agent 只读，不能管理模板")
+    get_template(template_id)
+    with get_db() as conn:
+        conn.execute("DELETE FROM log_templates WHERE id = ?", (template_id,))
+    return RedirectResponse(f"/templates?user_id={user['id']}", status_code=303)
 
 
 @app.post("/announcements")
@@ -1752,10 +2157,32 @@ async def agent_api_update_log(request: Request, log_id: int) -> JSONResponse:
 
 
 @app.get("/logs/new", response_class=HTMLResponse)
-def new_log(request: Request, log_type: str = "uav") -> HTMLResponse:
+def new_log(request: Request, log_type: str = "uav", template_id: int | None = None) -> HTMLResponse:
     user = current_user(request)
     if user["role"] == "agent":
         raise HTTPException(status_code=403, detail="Agent 只读，不能创建日志")
+    if template_id is not None:
+        template = get_template(template_id)
+        return templates.TemplateResponse(
+            request,
+            "form.html",
+            context(
+                request,
+                {
+                    "mode": "new",
+                    "log_type": CUSTOM_LOG_TYPE,
+                    "template_id": template_id,
+                    "log_config": {"label": template["schema"]["name"], "brief": [], "optional": []},
+                    "custom_schema": template["schema"],
+                    "custom_controls": template["schema"]["controls"],
+                    "is_custom_log": True,
+                    "fields": [],
+                    "values": {},
+                    "errors": [],
+                    "owner_id": user["id"],
+                },
+            ),
+        )
     if log_type not in LOG_TYPES:
         raise HTTPException(status_code=404, detail="日志类型不存在")
     return templates.TemplateResponse(
@@ -1766,7 +2193,11 @@ def new_log(request: Request, log_type: str = "uav") -> HTMLResponse:
             {
                 "mode": "new",
                 "log_type": log_type,
+                "template_id": None,
                 "log_config": LOG_TYPES[log_type],
+                "custom_schema": None,
+                "custom_controls": [],
+                "is_custom_log": False,
                 "fields": fields_for(log_type),
                 "values": {},
                 "errors": [],
@@ -1777,10 +2208,50 @@ def new_log(request: Request, log_type: str = "uav") -> HTMLResponse:
 
 
 @app.post("/logs/new", response_class=HTMLResponse)
-async def create_log(request: Request, log_type: str = "uav") -> Any:
+async def create_log(request: Request, log_type: str = "uav", template_id: int | None = None) -> Any:
     user = current_user(request)
     if user["role"] == "agent":
         raise HTTPException(status_code=403, detail="Agent 只读，不能创建日志")
+    if template_id is not None:
+        template = get_template(template_id)
+        schema = template["schema"]
+        form = parse_form_body(await request.body())
+        errors = validate_custom_log_form(schema, form)
+        owner_id = int(form.get("owner_id") or user["id"])
+        if errors:
+            return templates.TemplateResponse(
+                request,
+                "form.html",
+                context(
+                    request,
+                    {
+                        "mode": "new",
+                        "log_type": CUSTOM_LOG_TYPE,
+                        "template_id": template_id,
+                        "log_config": {"label": schema["name"], "brief": [], "optional": []},
+                        "custom_schema": schema,
+                        "custom_controls": schema["controls"],
+                        "is_custom_log": True,
+                        "fields": [],
+                        "values": sanitize_form_display_values(form),
+                        "errors": errors,
+                        "owner_id": owner_id,
+                    },
+                ),
+                status_code=400,
+            )
+        fields = build_custom_log_payload(schema, form)
+        timestamp = now_text()
+        with get_db() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO logs (log_type, title, creator_id, owner_id, fields_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (CUSTOM_LOG_TYPE, title_from_custom(schema, fields), user["id"], owner_id, json.dumps(fields, ensure_ascii=False), timestamp, timestamp),
+            )
+            log_id = cursor.lastrowid
+        return RedirectResponse(f"/logs/{log_id}?user_id={user['id']}", status_code=303)
     if log_type not in LOG_TYPES:
         raise HTTPException(status_code=404, detail="日志类型不存在")
     form = parse_form_body(await request.body())
@@ -1795,7 +2266,11 @@ async def create_log(request: Request, log_type: str = "uav") -> Any:
                 {
                     "mode": "new",
                     "log_type": log_type,
+                    "template_id": None,
                     "log_config": LOG_TYPES[log_type],
+                    "custom_schema": None,
+                    "custom_controls": [],
+                    "is_custom_log": False,
                     "fields": fields_for(log_type),
                     "values": sanitize_form_display_values(form),
                     "errors": errors,
@@ -1954,6 +2429,7 @@ def show_log(request: Request, log_id: int) -> HTMLResponse:
     mark_comment_permissions(comments, user)
     mention_count = mentioned_comment_count(comments, user)
     data_files = enrich_data_file_permissions(data_files_for(log_id=log_id), user)
+    custom_controls = custom_controls_from_fields(log["fields"]) if log["log_type"] == CUSTOM_LOG_TYPE else []
     return templates.TemplateResponse(
         request,
         "detail.html",
@@ -1965,6 +2441,8 @@ def show_log(request: Request, log_id: int) -> HTMLResponse:
                 "commentable": can_comment(user),
                 "comments": comments,
                 "mention_count": mention_count,
+                "is_custom_log": log["log_type"] == CUSTOM_LOG_TYPE,
+                "custom_controls": custom_controls,
                 "process_record_images": process_record_images_from_fields(log["fields"]),
                 "data_files": data_files,
                 "linkable_data_files": linkable_data_files_for_log(user, log_id),
@@ -1986,6 +2464,29 @@ def edit_log(request: Request, log_id: int) -> HTMLResponse:
         raise HTTPException(status_code=404, detail="日志不存在")
     if not can_edit(user, log):
         raise HTTPException(status_code=403, detail="没有修改该日志的权限")
+    if log["log_type"] == CUSTOM_LOG_TYPE:
+        schema = log["fields"].get("_template_schema") if isinstance(log["fields"].get("_template_schema"), dict) else {"name": log["type_label"], "controls": []}
+        return templates.TemplateResponse(
+            request,
+            "form.html",
+            context(
+                request,
+                {
+                    "mode": "edit",
+                    "log": log,
+                    "log_type": CUSTOM_LOG_TYPE,
+                    "template_id": None,
+                    "log_config": {"label": schema["name"], "brief": [], "optional": []},
+                    "custom_schema": schema,
+                    "custom_controls": schema["controls"],
+                    "is_custom_log": True,
+                    "fields": [],
+                    "values": log["fields"],
+                    "errors": [],
+                    "owner_id": log["owner_id"],
+                },
+            ),
+        )
     return templates.TemplateResponse(
         request,
         "form.html",
@@ -1995,7 +2496,11 @@ def edit_log(request: Request, log_id: int) -> HTMLResponse:
                 "mode": "edit",
                 "log": log,
                 "log_type": log["log_type"],
+                "template_id": None,
                 "log_config": LOG_TYPES[log["log_type"]],
+                "custom_schema": None,
+                "custom_controls": [],
+                "is_custom_log": False,
                 "fields": fields_for(log["log_type"]),
                 "values": log["fields"],
                 "errors": [],
@@ -2016,6 +2521,44 @@ async def update_log(request: Request, log_id: int) -> Any:
     if not can_edit(user, log):
         raise HTTPException(status_code=403, detail="没有修改该日志的权限")
     form = parse_form_body(await request.body())
+    if log["log_type"] == CUSTOM_LOG_TYPE:
+        schema = log["fields"].get("_template_schema") if isinstance(log["fields"].get("_template_schema"), dict) else {"name": log["type_label"], "controls": []}
+        errors = validate_custom_log_form(schema, form)
+        owner_id = int(form.get("owner_id") or log["owner_id"])
+        if errors:
+            return templates.TemplateResponse(
+                request,
+                "form.html",
+                context(
+                    request,
+                    {
+                        "mode": "edit",
+                        "log": log,
+                        "log_type": CUSTOM_LOG_TYPE,
+                        "template_id": None,
+                        "log_config": {"label": schema["name"], "brief": [], "optional": []},
+                        "custom_schema": schema,
+                        "custom_controls": schema["controls"],
+                        "is_custom_log": True,
+                        "fields": [],
+                        "values": sanitize_form_display_values(form),
+                        "errors": errors,
+                        "owner_id": owner_id,
+                    },
+                ),
+                status_code=400,
+            )
+        fields = build_custom_log_payload(schema, form)
+        with get_db() as conn:
+            conn.execute(
+                """
+                UPDATE logs
+                SET title = ?, owner_id = ?, fields_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (title_from_custom(schema, fields), owner_id, json.dumps(fields, ensure_ascii=False), now_text(), log_id),
+            )
+        return RedirectResponse(f"/logs/{log_id}?user_id={user['id']}", status_code=303)
     errors = validate_log_form(log["log_type"], form)
     owner_id = int(form.get("owner_id") or log["owner_id"])
     if errors:
@@ -2028,7 +2571,11 @@ async def update_log(request: Request, log_id: int) -> Any:
                     "mode": "edit",
                     "log": log,
                     "log_type": log["log_type"],
+                    "template_id": None,
                     "log_config": LOG_TYPES[log["log_type"]],
+                    "custom_schema": None,
+                    "custom_controls": [],
+                    "is_custom_log": False,
                     "fields": fields_for(log["log_type"]),
                     "values": sanitize_form_display_values(form),
                     "errors": errors,

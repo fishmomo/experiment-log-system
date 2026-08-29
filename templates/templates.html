@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+
+{% block title %}日志模板 - 试验日志记录系统{% endblock %}
+
+{% block content %}
+<section class="page-head">
+  <div>
+    <span class="eyebrow">模板中心</span>
+    <h1>自定义日志模板</h1>
+    <p>通过标题、文本框、富文本框、下拉框和表格等控件组合日志表单。自定义模板全员共享。</p>
+  </div>
+  {% if can_manage_templates %}
+    <a class="button" href="/templates/new?{{ query_user }}">新建模板</a>
+  {% endif %}
+</section>
+
+<section class="panel template-library">
+  <div class="section-head">
+    <div>
+      <span class="eyebrow">系统模板</span>
+      <h2>内置日志模板</h2>
+    </div>
+  </div>
+  <div class="template-card-grid">
+    {% for type_id, config in log_types.items() %}
+      <article class="template-card">
+        <div>
+          <span class="type-pill">系统</span>
+          <h3>{{ config.label }}</h3>
+          <p>内置模板，字段和导出格式由系统维护。</p>
+        </div>
+        <a class="button ghost" href="/logs/new?log_type={{ type_id }}&{{ query_user }}">使用模板</a>
+      </article>
+    {% endfor %}
+  </div>
+</section>
+
+<section class="panel template-library">
+  <div class="section-head">
+    <div>
+      <span class="eyebrow">共享模板</span>
+      <h2>用户自定义模板</h2>
+    </div>
+  </div>
+  {% if custom_templates %}
+    <div class="template-card-grid">
+      {% for item in custom_templates %}
+        <article class="template-card">
+          <div>
+            <span class="type-pill">自定义</span>
+            <h3>{{ item.name }}</h3>
+            <p>{{ item.description or "未填写模板说明" }}</p>
+            <small>{{ item.creator_name }} · {{ item.updated_at }} · {{ item.schema.controls | length }} 个控件</small>
+          </div>
+          <div class="template-actions">
+            <a class="button ghost" href="/logs/new?template_id={{ item.id }}&{{ query_user }}">使用模板</a>
+            {% if can_manage_templates %}
+              <a class="table-link" href="/templates/{{ item.id }}/edit?{{ query_user }}">编辑</a>
+              <form method="post" action="/templates/{{ item.id }}/delete?{{ query_user }}" onsubmit="return confirm('确认删除这个模板？已创建的日志不会受影响。')">
+                <button class="comment-action danger-action" type="submit">删除</button>
+              </form>
+            {% endif %}
+          </div>
+        </article>
+      {% endfor %}
+    </div>
+  {% else %}
+    <div class="empty compact-empty">暂无自定义模板</div>
+  {% endif %}
+</section>
+{% endblock %}

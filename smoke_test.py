@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import tempfile
 import zipfile
 import base64
@@ -34,6 +35,63 @@ def main() -> None:
             assert response.status_code == 200
             assert "日志列表" in response.text
             assert "styles.css?v=" in response.text
+
+            templates_page = client.get("/templates?user_id=1")
+            assert templates_page.status_code == 200
+            assert "自定义日志模板" in templates_page.text
+            assert "日志模板" in templates_page.text
+            agent_template_page = client.get("/templates/new?user_id=6")
+            assert agent_template_page.status_code == 403
+            custom_schema = {
+                "name": "外场自定义模板",
+                "controls": [
+                    {"id": "section", "type": "heading", "label": "简报信息"},
+                    {"id": "task", "type": "text", "label": "任务名称", "required": True},
+                    {"id": "work_date", "type": "date", "label": "作业日期", "required": True},
+                    {"id": "weather", "type": "select", "label": "天气类型", "options": ["晴", "阴", "雨"]},
+                    {"id": "record", "type": "richtext", "label": "过程记录", "wide": True},
+                    {"id": "params", "type": "table", "label": "参数表", "columns": ["频率", "时段"], "wide": True},
+                ],
+            }
+            create_template = client.post(
+                "/templates/new?user_id=1",
+                data={"schema_json": json.dumps(custom_schema, ensure_ascii=False), "description": "用于外场快速记录"},
+                follow_redirects=False,
+            )
+            assert create_template.status_code == 303
+            templates_page = client.get("/templates?user_id=2")
+            assert "外场自定义模板" in templates_page.text
+            assert "用于外场快速记录" in templates_page.text
+            template_id = app.get_template(1)["id"]
+            custom_new_page = client.get(f"/logs/new?template_id={template_id}&user_id=2")
+            assert custom_new_page.status_code == 200
+            assert "任务名称" in custom_new_page.text
+            assert "参数表" in custom_new_page.text
+            custom_created = client.post(
+                f"/logs/new?template_id={template_id}&user_id=2",
+                data={
+                    "owner_id": "2",
+                    "custom_task": "自定义模板冒烟",
+                    "custom_work_date": "2026-07-02",
+                    "custom_weather": "阴",
+                    "custom_record": "<div>自定义过程记录</div>",
+                    "custom_params": json.dumps([{"频率": "100Hz", "时段": "10:00-10:10"}], ensure_ascii=False),
+                },
+                follow_redirects=False,
+            )
+            assert custom_created.status_code == 303
+            custom_detail = client.get(custom_created.headers["location"])
+            assert custom_detail.status_code == 200
+            assert "外场自定义模板" in custom_detail.text
+            assert "自定义模板冒烟" in custom_detail.text
+            assert "100Hz" in custom_detail.text
+            custom_md = client.get(custom_created.headers["location"].split("?")[0] + "/export.md")
+            assert custom_md.status_code == 200
+            assert "参数表" in custom_md.text
+            assert "自定义过程记录" in custom_md.text
+            custom_docx = client.get(custom_created.headers["location"].split("?")[0] + "/export.docx")
+            assert custom_docx.status_code == 200
+            assert "wordprocessingml.document" in custom_docx.headers["content-type"]
 
             uploaded_image = client.post(
                 "/uploads/process-image?user_id=1",

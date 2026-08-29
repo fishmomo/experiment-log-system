@@ -16,6 +16,7 @@
       <nav class="primary-nav" aria-label="主导航">
         <a class="{% if current_path == '/' %}is-active{% endif %}" href="/?{{ query_user }}">日志台账</a>
         <a class="{% if current_path.startswith('/files') %}is-active{% endif %}" href="/files?{{ query_user }}">数据文件</a>
+        <a class="{% if current_path.startswith('/templates') %}is-active{% endif %}" href="/templates?{{ query_user }}">日志模板</a>
         <a class="{% if current_path.startswith('/announcements') %}is-active{% endif %}" href="/announcements?{{ query_user }}">
           公告栏
           {% set unread_mentions = mention_notice_count | default(announcement_notice_count | default(0), true) %}

@@ -42,39 +42,45 @@
     </label>
   </section>
 
-  <section class="form-section">
-    <h2>简报信息</h2>
+  {% if is_custom_log %}
+    {% for control in custom_controls %}
+      {% include "custom_field.html" %}
+    {% endfor %}
+  {% else %}
+    <section class="form-section">
+      <h2>简报信息</h2>
+      {% for name, label, kind in log_config.brief %}
+        {% if name not in wide_fields %}
+          {% include "field.html" %}
+        {% endif %}
+      {% endfor %}
+    </section>
+
+    <section class="form-section">
+      <h2>补充信息</h2>
+      {% for name, label, kind in log_config.optional %}
+        {% if name not in wide_fields %}
+          {% include "field.html" %}
+        {% endif %}
+      {% endfor %}
+    </section>
+
     {% for name, label, kind in log_config.brief %}
-      {% if name not in wide_fields %}
-        {% include "field.html" %}
+      {% if name in wide_fields %}
+        <section class="form-section full wide-field">
+          {% include "field.html" %}
+        </section>
       {% endif %}
     {% endfor %}
-  </section>
 
-  <section class="form-section">
-    <h2>补充信息</h2>
     {% for name, label, kind in log_config.optional %}
-      {% if name not in wide_fields %}
-        {% include "field.html" %}
+      {% if name in wide_fields %}
+        <section class="form-section full wide-field">
+          {% include "field.html" %}
+        </section>
       {% endif %}
     {% endfor %}
-  </section>
-
-  {% for name, label, kind in log_config.brief %}
-    {% if name in wide_fields %}
-      <section class="form-section full wide-field">
-        {% include "field.html" %}
-      </section>
-    {% endif %}
-  {% endfor %}
-
-  {% for name, label, kind in log_config.optional %}
-    {% if name in wide_fields %}
-      <section class="form-section full wide-field">
-        {% include "field.html" %}
-      </section>
-    {% endif %}
-  {% endfor %}
+  {% endif %}
 
   <div class="form-actions full">
     <button type="submit">{% if mode == "new" %}发布日志{% else %}保存修改{% endif %}</button>
@@ -367,5 +373,214 @@
     frequencyAddButton?.addEventListener('click', () => addFrequencyRow());
     frequencyRowsInput.closest('form')?.addEventListener('submit', syncFrequencyRows);
   }
+
+  document.querySelectorAll('[data-rich-field]').forEach((editor) => {
+    const fieldName = editor.dataset.richField;
+    const input = document.querySelector(`input[name="${fieldName}"]`);
+    if (!input || fieldName === 'process_record') return;
+    const block = editor.closest('.field-block');
+    const toolbar = block?.querySelector('.rich-toolbar');
+    const tools = block?.querySelector('.image-size-tools');
+    const sizeInput = tools?.querySelector('input[type="range"]');
+    const removeButton = tools?.querySelector('button');
+    let selectedImage = null;
+
+    function sync() {
+      editor.querySelectorAll('.image-grid img').forEach((image) => {
+        image.dataset.grid = 'true';
+        image.classList.add('grid-image');
+        image.style.width = '100%';
+        image.style.maxWidth = '100%';
+        image.style.height = '180px';
+        image.style.objectFit = 'contain';
+      });
+      input.value = editor.innerHTML.trim();
+    }
+
+    function insertNode(node) {
+      const selection = window.getSelection();
+      if (!selection || !selection.rangeCount) {
+        editor.append(node);
+        return;
+      }
+      const range = selection.getRangeAt(0);
+      if (!editor.contains(range.commonAncestorContainer)) {
+        editor.append(node);
+        return;
+      }
+      range.deleteContents();
+      range.insertNode(node);
+      range.setStartAfter(node);
+      range.setEndAfter(node);
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+
+    function prepareImage(image) {
+      image.draggable = true;
+      image.alt = image.alt || '过程记录图片';
+      image.style.maxWidth = '100%';
+    }
+
+    async function uploadImage(file) {
+      const formData = new FormData();
+      formData.append('image', file);
+      const response = await fetch(`/uploads/process-image?{{ query_user }}`, {method: 'POST', body: formData});
+      if (!response.ok) throw new Error('图片上传失败');
+      return response.json();
+    }
+
+    function selectImage(image) {
+      selectedImage?.classList.remove('is-selected');
+      selectedImage = image;
+      selectedImage.classList.add('is-selected');
+      tools?.classList.remove('is-hidden');
+      if (sizeInput) sizeInput.value = parseInt(image.style.width || image.width || 360, 10);
+    }
+
+    function insertImageUrl(url) {
+      const image = document.createElement('img');
+      image.src = url;
+      image.style.width = '360px';
+      image.style.maxWidth = '100%';
+      image.alt = '过程记录图片';
+      prepareImage(image);
+      insertNode(image);
+      insertNode(document.createElement('br'));
+      selectImage(image);
+      sync();
+    }
+
+    editor.querySelectorAll('img').forEach(prepareImage);
+    editor.addEventListener('input', sync);
+    editor.addEventListener('click', (event) => {
+      if (event.target instanceof HTMLImageElement) selectImage(event.target);
+    });
+    editor.addEventListener('paste', (event) => {
+      const files = Array.from(event.clipboardData?.items || [])
+        .filter((item) => item.type.startsWith('image/'))
+        .map((item) => item.getAsFile())
+        .filter(Boolean);
+      if (!files.length) return;
+      event.preventDefault();
+      files.forEach((file) => uploadImage(file).then((result) => insertImageUrl(result.url)).catch(() => alert('图片上传失败，请重试。')));
+    });
+    editor.addEventListener('dragover', (event) => event.preventDefault());
+    editor.addEventListener('drop', (event) => {
+      const files = Array.from(event.dataTransfer?.files || []).filter((file) => file.type.startsWith('image/'));
+      if (!files.length) return;
+      event.preventDefault();
+      files.forEach((file) => uploadImage(file).then((result) => insertImageUrl(result.url)).catch(() => alert('图片上传失败，请重试。')));
+    });
+    sizeInput?.addEventListener('input', () => {
+      if (!selectedImage) return;
+      selectedImage.style.width = `${sizeInput.value}px`;
+      selectedImage.style.maxWidth = '100%';
+      sync();
+    });
+    removeButton?.addEventListener('click', () => {
+      selectedImage?.remove();
+      selectedImage = null;
+      tools?.classList.add('is-hidden');
+      sync();
+    });
+    toolbar?.addEventListener('click', (event) => {
+      const button = event.target.closest('button');
+      if (!button) return;
+      editor.focus();
+      if (button.dataset.command) {
+        document.execCommand(button.dataset.command, false, null);
+      } else if (button.dataset.action === 'caption' && selectedImage) {
+        const caption = document.createElement('div');
+        caption.className = 'image-caption';
+        caption.contentEditable = 'true';
+        caption.textContent = '图注：';
+        selectedImage.insertAdjacentElement('afterend', caption);
+      } else if (button.dataset.action === 'grid') {
+        const images = Array.from(editor.querySelectorAll('img'));
+        if (!images.length) return;
+        const grid = document.createElement('div');
+        grid.className = 'image-grid';
+        images.forEach((image) => {
+          const caption = image.nextElementSibling?.classList?.contains('image-caption') ? image.nextElementSibling : null;
+          const figure = document.createElement('figure');
+          figure.append(image);
+          if (caption) figure.append(caption);
+          grid.append(figure);
+        });
+        editor.append(grid);
+      }
+      sync();
+    });
+    input.closest('form')?.addEventListener('submit', sync);
+    sync();
+  });
+
+  document.querySelectorAll('[data-custom-table]').forEach((block) => {
+    const input = block.querySelector('input[type="hidden"]');
+    const tbody = block.querySelector('tbody');
+    const addButton = block.querySelector('[data-custom-table-add]');
+    const columns = JSON.parse(block.dataset.columns || '[]');
+    if (!input || !tbody || !columns.length) return;
+
+    function readRows() {
+      try {
+        const parsed = JSON.parse(input.value || '[]');
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    }
+
+    function syncRows() {
+      const rows = Array.from(tbody.querySelectorAll('tr')).map((row) => {
+        const item = {};
+        columns.forEach((column) => {
+          item[column] = row.querySelector(`[data-column="${CSS.escape(column)}"]`)?.value.trim() || '';
+        });
+        return item;
+      }).filter((row) => Object.values(row).some(Boolean));
+      input.value = JSON.stringify(rows);
+      Array.from(tbody.querySelectorAll('tr')).forEach((row, index) => {
+        row.querySelector('[data-index]').textContent = index + 1;
+      });
+    }
+
+    function addRow(row = {}) {
+      const tr = document.createElement('tr');
+      const indexCell = document.createElement('td');
+      indexCell.dataset.index = '';
+      tr.append(indexCell);
+      columns.forEach((column) => {
+        const td = document.createElement('td');
+        const inputField = document.createElement('input');
+        inputField.type = 'text';
+        inputField.dataset.column = column;
+        inputField.value = row[column] || '';
+        td.append(inputField);
+        tr.append(td);
+      });
+      const actionCell = document.createElement('td');
+      const deleteButton = document.createElement('button');
+      deleteButton.type = 'button';
+      deleteButton.textContent = '删除';
+      actionCell.append(deleteButton);
+      tr.append(actionCell);
+      tr.addEventListener('input', syncRows);
+      deleteButton.addEventListener('click', () => {
+        tr.remove();
+        if (!tbody.querySelector('tr')) addRow();
+        syncRows();
+      });
+      tbody.append(tr);
+      syncRows();
+    }
+
+    const existingRows = readRows();
+    if (existingRows.length) existingRows.forEach((row) => addRow(row));
+    else addRow();
+    addButton?.addEventListener('click', () => addRow());
+    input.closest('form')?.addEventListener('submit', syncRows);
+  });
 </script>
 {% endblock %}

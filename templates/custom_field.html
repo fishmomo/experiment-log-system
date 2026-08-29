@@ -1,0 +1,80 @@
+{% set field_name = custom_field_name(control) %}
+
+{% if control.type == "heading" %}
+  <section class="form-section full custom-heading">
+    <h2>{{ control.label }}</h2>
+  </section>
+{% elif control.type == "note" %}
+  <section class="form-section full custom-note">
+    <p>{{ control.label }}</p>
+  </section>
+{% elif control.type == "divider" %}
+  <section class="form-section full custom-divider" aria-hidden="true"></section>
+{% elif control.type == "richtext" %}
+  <section class="form-section full wide-field">
+    <div class="field-block">
+      <div class="field-label">{{ control.label }}{% if control.required %}<span class="required-mark">必填</span>{% endif %}</div>
+      <input type="hidden" name="{{ field_name }}" value="{{ values.get(field_name, control.default or '') | e }}">
+      <div class="rich-toolbar" aria-label="{{ control.label }}工具栏">
+        <button type="button" data-command="bold">加粗</button>
+        <button type="button" data-command="insertUnorderedList">列表</button>
+        <button type="button" data-action="caption">图注</button>
+        <button type="button" data-action="grid">多图网格</button>
+      </div>
+      <div class="rich-editor" contenteditable="true" data-rich-field="{{ field_name }}">{{ values.get(field_name, control.default or '') | safe }}</div>
+      <div class="image-size-tools is-hidden">
+        <span>图片宽度</span>
+        <input type="range" min="120" max="760" step="20" value="360">
+        <button type="button">移除图片</button>
+      </div>
+      {% if control.placeholder %}<div class="field-hint">{{ control.placeholder }}</div>{% endif %}
+    </div>
+  </section>
+{% elif control.type == "table" %}
+  <section class="form-section full wide-field">
+    <div class="field-block custom-table-field" data-custom-table="{{ field_name }}" data-columns='{{ control.columns | tojson }}'>
+      <div class="field-label">{{ control.label }}{% if control.required %}<span class="required-mark">必填</span>{% endif %}</div>
+      <input type="hidden" name="{{ field_name }}" value='{{ values.get(field_name, "[]") if values.get(field_name) is string else values.get(field_name, []) | tojson }}'>
+      <div class="frequency-table-wrap">
+        <table class="frequency-table">
+          <thead>
+            <tr>
+              <th>序号</th>
+              {% for column in control.columns %}
+                <th>{{ column }}</th>
+              {% endfor %}
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="table-actions"><button type="button" data-custom-table-add>新增行</button></div>
+      {% if control.placeholder %}<div class="field-hint">{{ control.placeholder }}</div>{% endif %}
+    </div>
+  </section>
+{% else %}
+  <label {% if control.wide %}class="full"{% endif %}>
+    {{ control.label }}{% if control.required %}<span class="required-mark">必填</span>{% endif %}
+    {% if control.type == "textarea" %}
+      <textarea name="{{ field_name }}" rows="4" placeholder="{{ control.placeholder }}">{{ values.get(field_name, control.default or '') }}</textarea>
+    {% elif control.type == "select" %}
+      <select name="{{ field_name }}">
+        <option value="" {% if not values.get(field_name, control.default or '') %}selected{% endif %}>请选择</option>
+        {% for option in control.options %}
+          <option value="{{ option }}" {% if values.get(field_name, control.default or '') == option %}selected{% endif %}>{{ option }}</option>
+        {% endfor %}
+      </select>
+    {% elif control.type == "radio" %}
+      <div class="radio-row">
+        {% for option in control.options %}
+          <label><input type="radio" name="{{ field_name }}" value="{{ option }}" {% if values.get(field_name, control.default or '') == option %}checked{% endif %}> {{ option }}</label>
+        {% endfor %}
+      </div>
+    {% elif control.type == "date" or control.type == "time" %}
+      <input type="{{ control.type }}" name="{{ field_name }}" value="{{ values.get(field_name, control.default or '') }}" placeholder="{{ control.placeholder }}">
+    {% else %}
+      <input type="text" name="{{ field_name }}" value="{{ values.get(field_name, control.default or '') }}" placeholder="{{ control.placeholder }}">
+    {% endif %}
+  </label>
+{% endif %}
